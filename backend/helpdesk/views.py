@@ -922,10 +922,18 @@ class PublicGuideList(generics.ListAPIView):
     serializer_class = GuideArticleSerializer
 
     def get_queryset(self):
-        return GuideArticle.objects.filter(
+        qs = GuideArticle.objects.filter(
             status=GuideArticle.Status.PUBLISHED,
             audience__in=get_permitted_audiences(self.request),
         ).select_related('created_by', 'updated_by')
+        q = self.request.query_params.get('q', '').strip()
+        if q:
+            qs = qs.filter(
+                Q(title__icontains=q) |
+                Q(summary__icontains=q) |
+                Q(tags__icontains=q)
+            )
+        return qs
 
 
 class PublicSoftwareList(generics.ListAPIView):
@@ -935,10 +943,18 @@ class PublicSoftwareList(generics.ListAPIView):
     serializer_class = SoftwareResourceSerializer
 
     def get_queryset(self):
-        return SoftwareResource.objects.filter(
+        qs = SoftwareResource.objects.filter(
             status=SoftwareResource.Status.ACTIVE,
             audience__in=get_permitted_audiences(self.request),
         ).select_related('guide', 'updated_by')
+        q = self.request.query_params.get('q', '').strip()
+        if q:
+            qs = qs.filter(
+                Q(title__icontains=q) |
+                Q(description__icontains=q) |
+                Q(os__icontains=q)
+            )
+        return qs
 
 
 class AdminGuideListCreate(generics.ListCreateAPIView):

@@ -88,6 +88,41 @@ async function getOfficeHours(): Promise<OfficeHourRow[]> {
   }
 }
 
+// ── Server-side search helpers ────────────────────────────────────────────────
+
+interface GuideResult {
+  id: number; title: string; slug: string; summary: string;
+  pdf_url: string | null; tags: string[];
+}
+interface SoftwareResult {
+  id: number; title: string; description: string;
+  os: string; version: string; file_url: string | null; download_url: string;
+}
+
+async function searchGuides(q: string): Promise<GuideResult[]> {
+  if (!q.trim()) return [];
+  try {
+    const base = process.env.DJANGO_INTERNAL_URL ?? "http://127.0.0.1:8000";
+    const res = await fetch(`${base}/api/v1/guides/?q=${encodeURIComponent(q)}`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return [];
+    return (await res.json()) as GuideResult[];
+  } catch { return []; }
+}
+
+async function searchSoftware(q: string): Promise<SoftwareResult[]> {
+  if (!q.trim()) return [];
+  try {
+    const base = process.env.DJANGO_INTERNAL_URL ?? "http://127.0.0.1:8000";
+    const res = await fetch(`${base}/api/v1/software/?q=${encodeURIComponent(q)}`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return [];
+    return (await res.json()) as SoftwareResult[];
+  } catch { return []; }
+}
+
 // ── Per-page metadata ─────────────────────────────────────────────────────────
 export const metadata: Metadata = {
   title: "IIC IT & NOC Helpdesk",
@@ -145,6 +180,12 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
   const { q = "" } = await searchParams;
   const officeHours = await getOfficeHours();
   const isOpen      = isWithinOfficeHours(officeHours);
+
+  // Fetch guide and software search results server-side when a query is present.
+  // Runs in parallel with each other (both start simultaneously).
+  const [guides, software] = q.trim()
+    ? await Promise.all([searchGuides(q), searchSoftware(q)])
+    : [[] as GuideResult[], [] as SoftwareResult[]];
 
   return (
     <>
@@ -219,6 +260,137 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
             <ServiceSection initialQuery={q} />
           </div>
         </section>
+
+        {/* ── Guide + Software search results (only shown when q is present) ── */}
+        {q.trim() && (guides.length > 0 || software.length > 0) && (
+          <section className="services-section" aria-label="Search results — guides and software">
+            <div className="shell">
+              {guides.length > 0 && (
+                <>
+                  <div className="section-heading" style={{ marginBottom: 18 }}>
+                    <div>
+                      <p className="eyebrow">Help guides</p>
+                      <h2>
+                        {guides.length} guide{guides.length !== 1 ? "s" : ""} matching &ldquo;{q}&rdquo;
+                      </h2>
+                    </div>
+                  </div>
+                  <div style={{ display: "grid", gap: 12, marginBottom: 32 }}>
+                    {guides.map((g) => (
+                      <a
+                        key={g.id}
+                        href={`/help/${g.slug}`}
+                        style={{
+                          display: "flex", alignItems: "flex-start", gap: 16,
+                          background: "#fff", border: "1px solid #e2e8f0",
+                          borderRadius: 14, padding: "16px 20px",
+                          textDecoration: "none", color: "inherit",
+                          transition: "border-color 140ms, box-shadow 140ms",
+                        }}
+                      >
+                        <BookOpen
+                          size={20}
+                          style={{ color: "#234395", flexShrink: 0, marginTop: 2 }}
+                          aria-hidden="true"
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: ".95rem", color: "#1e293b" }}>
+                            {g.title}
+                          </p>
+                          <p style={{ margin: 0, fontSize: ".83rem", color: "#64748b", lineHeight: 1.5 }}>
+                            {g.summary}
+                          </p>
+                          {g.tags?.length > 0 && (
+                            <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                              {g.tags.slice(0, 4).map((tag) => (
+                                <span key={tag} style={{
+                                  fontSize: ".72rem", fontWeight: 700, padding: "2px 8px",
+                                  borderRadius: 999, background: "#eef2ff", color: "#3730a3",
+                                }}>
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        {g.pdf_url && (
+                          <span style={{
+                            flexShrink: 0, fontSize: ".75rem", fontWeight: 700,
+                            background: "#f0fdf4", color: "#166534",
+                            padding: "4px 10px", borderRadius: 999,
+                          }}>
+                            PDF
+                          </span>
+                        )}
+                      </a>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {software.length > 0 && (
+                <>
+                  <div className="section-heading" style={{ marginBottom: 18 }}>
+                    <div>
+                      <p className="eyebrow">Software catalogue</p>
+                      <h2>
+                        {software.length} item{software.length !== 1 ? "s" : ""} matching &ldquo;{q}&rdquo;
+                      </h2>
+                    </div>
+                  </div>
+                  <div style={{ display: "grid", gap: 12 }}>
+                    {software.map((sw) => (
+                      <a
+                        key={sw.id}
+                        href="/software"
+                        style={{
+                          display: "flex", alignItems: "flex-start", gap: 16,
+                          background: "#fff", border: "1px solid #e2e8f0",
+                          borderRadius: 14, padding: "16px 20px",
+                          textDecoration: "none", color: "inherit",
+                          transition: "border-color 140ms",
+                        }}
+                      >
+                        <ArrowRight
+                          size={18}
+                          style={{ color: "#234395", flexShrink: 0, marginTop: 3 }}
+                          aria-hidden="true"
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: ".95rem", color: "#1e293b" }}>
+                            {sw.title}
+                          </p>
+                          <p style={{ margin: 0, fontSize: ".83rem", color: "#64748b", lineHeight: 1.5 }}>
+                            {sw.description}
+                          </p>
+                          {(sw.os || sw.version) && (
+                            <p style={{ margin: "6px 0 0", fontSize: ".77rem", color: "#94a3b8" }}>
+                              {[sw.os, sw.version].filter(Boolean).join(" · ")}
+                            </p>
+                          )}
+                        </div>
+                      </a>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* ── Guide + Software search results — no matches ── */}
+        {q.trim() && guides.length === 0 && software.length === 0 && (
+          <section className="services-section" aria-live="polite">
+            <div className="shell">
+              <p style={{ color: "#64748b", fontSize: ".9rem" }}>
+                No guides or software found for &ldquo;{q}&rdquo;.{" "}
+                <a href="/#services" style={{ color: "#234395", fontWeight: 700 }}>
+                  Clear search
+                </a>
+              </p>
+            </div>
+          </section>
+        )}
 
         {/* ── Resource strip ── */}
         <ResourceStripAnimated>
