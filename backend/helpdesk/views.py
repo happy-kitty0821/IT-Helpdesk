@@ -928,6 +928,8 @@ class PublicGuideList(generics.ListAPIView):
         ).select_related('created_by', 'updated_by')
         q = self.request.query_params.get('q', '').strip()
         if q:
+            # All filters applied AFTER status=PUBLISHED and audience check —
+            # the search can never surface unpublished or audience-restricted guides.
             qs = qs.filter(
                 Q(title__icontains=q) |
                 Q(summary__icontains=q) |
@@ -943,16 +945,21 @@ class PublicSoftwareList(generics.ListAPIView):
     serializer_class = SoftwareResourceSerializer
 
     def get_queryset(self):
+        # status=ACTIVE and audience filter applied first — ?q= can never surface
+        # inactive or audience-restricted software (no IDOR).
         qs = SoftwareResource.objects.filter(
             status=SoftwareResource.Status.ACTIVE,
             audience__in=get_permitted_audiences(self.request),
         ).select_related('guide', 'updated_by')
         q = self.request.query_params.get('q', '').strip()
         if q:
+            # platforms is a JSONField (list of strings) — filter via name and description;
+            # PostgreSQL JSONField supports __icontains on text content.
             qs = qs.filter(
-                Q(title__icontains=q) |
+                Q(name__icontains=q) |
                 Q(description__icontains=q) |
-                Q(os__icontains=q)
+                Q(version__icontains=q) |
+                Q(licence_notes__icontains=q)
             )
         return qs
 
