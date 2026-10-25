@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -450,12 +450,12 @@ export default function AdminOverview() {
                     <svg viewBox={`0 0 100 ${H}`} preserveAspectRatio="none"
                       style={{ width: "100%", height: H }} aria-hidden="true">
                       <defs>
-                        <linearGradient id="vol-grad" x1="0" y1="0" x2="0" y2="1">
+                        <linearGradient id="dash-vol-grad" x1="0" y1="0" x2="0" y2="1">
                           <stop offset="0%" stopColor="#234395" stopOpacity="0.2" />
                           <stop offset="100%" stopColor="#234395" stopOpacity="0.02" />
                         </linearGradient>
                       </defs>
-                      <path d={areaPath} fill="url(#vol-grad)" />
+                      <path d={areaPath} fill="url(#dash-vol-grad)" />
                       <path d={linePath} fill="none" stroke="#234395"
                         strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
                         vectorEffect="non-scaling-stroke" />
@@ -559,12 +559,12 @@ export default function AdminOverview() {
                     <svg viewBox={`0 0 100 ${H}`} preserveAspectRatio="none"
                       style={{ width: "100%", height: H }} aria-hidden="true">
                       <defs>
-                        <linearGradient id="res-grad" x1="0" y1="0" x2="0" y2="1">
+                        <linearGradient id="dash-res-grad" x1="0" y1="0" x2="0" y2="1">
                           <stop offset="0%" stopColor="#16a34a" stopOpacity="0.2" />
                           <stop offset="100%" stopColor="#16a34a" stopOpacity="0.02" />
                         </linearGradient>
                       </defs>
-                      <path d={areaPath} fill="url(#res-grad)" />
+                      <path d={areaPath} fill="url(#dash-res-grad)" />
                       <path d={linePath} fill="none" stroke="#16a34a"
                         strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
                         vectorEffect="non-scaling-stroke" />

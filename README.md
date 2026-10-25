@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 <img src="backend/iic-logo.png" alt="Itahari International College" height="80" />
 
@@ -83,17 +83,17 @@
 │  ┌──────────────────────────────────────────────────────────────────────┐  │
 │  │  cloudflared  (tunnel daemon)  →  Next.js :3000                      │  │
 │  └───────────────────────────┬──────────────────────────────────────────┘  │
-│                               │                                             │
+│                               │                                            │
 │  ┌────────────────────────────▼─────────────────────────────────────────┐  │
-│  │  Next.js 16  (App Router · pnpm · port 3000)                        │  │
+│  │  Next.js 16  (App Router · pnpm · port 3000)                         │  │
 │  │  Static pages  ·  API proxy rewrites  ·  SSE Route Handlers          │  │
 │  └────────────────────────────┬─────────────────────────────────────────┘  │
-│                               │  HTTP/1.1 (localhost)                       │
+│                               │  HTTP/1.1 (localhost)                      │
 │  ┌────────────────────────────▼─────────────────────────────────────────┐  │
 │  │  Django 6.1  +  Gunicorn gthread (Linux) / Waitress (Windows)        │  │
 │  │  port 8000  ·  DRF REST API  ·  SSE StreamingHttpResponse            │  │
 │  └───────┬──────────────────────────────────────┬────────────────────-─┘   │
-│           │  Django ORM                           │  redis-py               │
+│           │  Django ORM                           │  redis-py              │
 │           ▼                                       ▼                        │
 │  ┌──────────────────┐              ┌──────────────────────────────────┐    │
 │  │  SQLite (dev)    │              │  Redis  :6379                    │    │
@@ -101,8 +101,8 @@
 │  └──────────────────┘              └──────────┬───────────────────────┘    │
 │                                               ▼                            │
 │                              ┌───────────────────────────────────────┐     │
-│                              │  Celery workers + beat scheduler       │     │
-│                              │  SLA alerts · auto-close · outbox      │     │
+│                              │  Celery workers + beat scheduler      │     │
+│                              │  SLA alerts · auto-close · outbox     │     │
 │                              └───────────────────────────────────────┘     │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -143,7 +143,7 @@ first, bypassing the proxy buffer that would otherwise starve SSE streams.
 | ⭐ Satisfaction feedback | 1–5 star rating + comment after resolution |
 | 🔑 Account recovery | Dedicated workflow with credentials email |
 | 🔐 Authentication | Email/password + Google Workspace SSO |
-| 📚 Self-service | PDF guides, software catalogue, service status board |
+| 📚 Self-service | PDF guides (search + tag filter), software catalogue (search + platform filter), service status board |
 
 ### Staff admin panel (`/admin`)
 
@@ -239,13 +239,15 @@ IIC-IT Helpdesk/
 │   │   └── api/v1/                   ← Next.js Route Handlers (SSE + uploads)
 │   ├── components/
 │   │   ├── site-header.tsx
-│   │   └── admin-shell.tsx           ← Sidebar nav + role-gated items
+│   │   ├── admin-shell.tsx           ← Sidebar nav + role-gated items
+│   │   └── software-download-button.tsx ← Client component for gated file downloads
 │   ├── hooks/
 │   │   └── use-ticket-stream.ts      ← EventSource hook (auto-reconnect)
 │   ├── lib/
 │   │   ├── auth.ts                   ← AuthUser type + role helpers
 │   │   └── admin-api.ts              ← Admin API helpers + types
-│   └── next.config.ts                ← Rewrites, proxyTimeout, SSE headers
+│   └── next.config.ts                ← Rewrites, proxyTimeout, SSE headers, CSP
+│   └── proxy.ts                      ← Next.js edge proxy: admin route guard + API browser block
 │
 ├── k6/                               ← 13 performance + functional test files
 ├── deploy/
@@ -546,6 +548,15 @@ celery -A Project beat   --loglevel=info    # iic-helpdesk-celery-beat
 
 All outgoing email routes through `helpdesk/email_dispatch.py`:
 `resolve_and_send(event_type, context, to_email)`.
+
+**Notification dispatch (async, non-blocking):**
+
+Ticket lifecycle signals call `send_event()` from within `post_save` — to avoid adding latency to the HTTP response:
+
+- **Email channels** (SMTP / Mailgun): writes a `NotificationOutbox` row immediately (~2 ms DB write). The `deliver_notification_outbox` Celery beat task picks it up every 2 minutes with exponential back-off retry.
+- **Webhook channels** (Discord / Teams / Slack): dispatched in a daemon thread — fire-and-forget.
+
+This means ticket creation returns instantly regardless of email provider speed.
 
 **Transport precedence (highest → lowest):**
 
