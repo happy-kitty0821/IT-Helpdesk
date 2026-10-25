@@ -1,5 +1,6 @@
 ﻿import type { Metadata } from "next";
-import { BookOpen, ExternalLink, MonitorSmartphone, Search } from "lucide-react";
+import React from "react";
+import { BookOpen, ExternalLink, Globe, MonitorSmartphone, Search, Smartphone, Terminal } from "lucide-react";
 import Link from "next/link";
 import { SiteHeader } from "@/components/site-header";
 import { SoftwareDownloadButton } from "@/components/software-download-button";
@@ -26,13 +27,13 @@ const AUDIENCE_LABELS: Record<string, string> = {
   staff:   "Faculty & staff",
 };
 
-const PLATFORM_ICONS: Record<string, string> = {
-  Windows: "🪟",
-  macOS:   "🍎",
-  Linux:   "🐧",
-  Web:     "🌐",
-  Android: "🤖",
-  iOS:     "📱",
+const PLATFORM_ICONS: Record<string, React.ReactNode> = {
+  Windows: <MonitorSmartphone size={13} aria-hidden="true" />,
+  macOS:   <MonitorSmartphone size={13} aria-hidden="true" />,
+  Linux:   <Terminal          size={13} aria-hidden="true" />,
+  Web:     <Globe             size={13} aria-hidden="true" />,
+  Android: <Smartphone        size={13} aria-hidden="true" />,
+  iOS:     <Smartphone        size={13} aria-hidden="true" />,
 };
 
 function formatBytes(bytes: number): string {
@@ -188,10 +189,11 @@ export default async function SoftwarePage({
                     background: isActive ? "#eef2ff" : "#f8fafc",
                     color:      isActive ? "#4338ca" : "#475569",
                     border: `1.5px solid ${isActive ? "#a5b4fc" : "transparent"}`,
+                    display: "inline-flex", alignItems: "center", gap: 5,
                   }}
                 >
                   {PLATFORM_ICONS[p] && (
-                    <span aria-hidden="true" style={{ marginRight: 5 }}>{PLATFORM_ICONS[p]}</span>
+                    <span aria-hidden="true">{PLATFORM_ICONS[p]}</span>
                   )}
                   {p}
                 </Link>
@@ -255,15 +257,20 @@ export default async function SoftwarePage({
                     <div className="catalog-meta" style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
                       {/* Platforms with icons */}
                       {item.platforms.length > 0 && (
-                        <span style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                        <span style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                           {item.platforms.map((p) => (
-                            <span key={p} title={p} style={{ fontSize: ".82rem" }}>
-                              {PLATFORM_ICONS[p] ?? p}
+                            <span
+                              key={p}
+                              title={p}
+                              style={{
+                                display: "inline-flex", alignItems: "center", gap: 4,
+                                fontSize: ".76rem", color: "#475569",
+                              }}
+                            >
+                              {PLATFORM_ICONS[p] ?? null}
+                              {p}
                             </span>
                           ))}
-                          <span style={{ fontSize: ".78rem", color: "#64748b" }}>
-                            {item.platforms.join(", ")}
-                          </span>
                         </span>
                       )}
 
