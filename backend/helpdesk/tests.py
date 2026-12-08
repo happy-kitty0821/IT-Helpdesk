@@ -1246,3 +1246,425 @@ class EmailVerificationWithConfigServiceTests(TestCase):
         preview_dict = cfg.to_mailer_dict()
         # We intentionally do NOT log or print preview_dict['OPTIONS']['password']
         self.assertIn('password', preview_dict['OPTIONS'])
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Two-factor authentication + known-device flow (FEAT-003)
+# ═════════════════════════════════════════════════════════════════════════════
+
+import hashlib
+import uuid as _uuid
+
+import pyotp
+from rest_framework.test import APIClient
+
+from . import twofactor as _twofactor
+from .models import (
+    NotificationChannel,
+    NotificationOutbox,
+    TwoFactorAuditEvent,
+    TwoFactorBackupCode,
+    TwoFactorConfig,
+    TwoFactorPendingLogin,
+    UserDevice,
+)
+from .serializers import GoogleCredentialSerializer
+
+
+@DISABLE_EMAIL
+class TwoFactorTests(APITestCase):
+    """
+    TOTP 2FA enrollment, login challenge, backup codes, known-device
+    skip, new-device email, staff forced enrollment, admin reset and
+    the SSO exemption — the full FEAT-003 coverage matrix.
+    """
+
+    PASSWORD = 'Safe-Password-2026!'
+
+    def setUp(self):
+        # Fresh API client per test; enforce_csrf_checks is False by
+        # default so csrf_protect-decorated views accept plain posts.
+        self.api = APIClient()
+        # Reset the DRF throttle counters — the auth_2fa_verify rule
+        # (10/min per IP) would otherwise lock out 127.0.0.1 across the
+        # whole TwoFactorTests run.
+        from django.core.cache import cache
+        cache.clear()
+
+    # ── Helpers ──────────────────────────────────────────────────────────────
+
+    def _make_staff_user(self, username='staff.agent', role='it_agent'):
+        """Verified user holding a staff RoleGrant (2FA mandatory)."""
+        user = _make_verified_user(username, f'{username}@iic.edu.np', self.PASSWORD)
+        RoleGrant.objects.create(user=user, role=role)
+        return user
+
+    def _make_admin(self):
+        """Active, verified superuser with the administrator role."""
+        User = get_user_model()
+        admin = User.objects.create_superuser(
+            'twofa_admin', 'twofa.admin@iic.edu.np', 'Admin-Test-Pass-2026!'
+        )
+        RoleGrant.objects.create(user=admin, role='administrator')
+        admin.is_active = True
+        admin.save(update_fields=['is_active'])
+        admin.profile.email_verified = True
+        admin.profile.email_verified_at = timezone.now()
+        admin.profile.save(update_fields=['email_verified', 'email_verified_at'])
+        return admin
+
+    def _make_email_channel(self):
+        """Active email_smtp channel so send_event writes outbox rows."""
+        NotificationChannel.objects.create(
+            type='email_smtp', name='2FA Test SMTP', is_active=True,
+            config={
+                'host': 'smtp.example.com', 'port': 587,
+                'username': 'test@example.com', 'password': 'testpass',
+                'from_email': 'test@example.com',
+                'use_tls': True, 'use_ssl': False,
+            }
+        )
+
+    def _enable_2fa(self, user):
+        """Enroll *user* in TOTP via the service layer.
+
+        Returns (totp, backup_codes) — generate codes with totp.now()
+        at the moment of use; codes rotate every 30 s.
+        """
+        uri = _twofactor.begin_enrollment(user)
+        secret = uri.split('secret=')[1].split('&')[0]
+        totp = pyotp.TOTP(secret)
+        codes = _twofactor.confirm_enrollment(user, totp.now())
+        self.assertIsNotNone(codes, 'Enrollment confirmation must succeed')
+        self.assertTrue(
+            TwoFactorConfig.objects.get(user=user).is_enabled
+        )
+        return totp, codes
+
+    def _wrong_otp(self, totp):
+        """A 6-digit value that is not the current (±1 window) TOTP code."""
+        return f'{(int(totp.now()) + 1) % 1_000_000:06d}'
+
+    def _login(self, identifier, **extra):
+        payload = {'identifier': identifier, 'password': self.PASSWORD}
+        payload.update(extra)
+        return self.api.post('/api/v1/auth/login/', payload, format='json')
+
+    def _pending_login(self, user):
+        """Password login for a 2FA-enrolled user from an unknown device
+        → 202 with a pending_token."""
+        resp = self._login(user.email)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(resp.data.get('code'), '2fa_required')
+        self.assertIn('pending_token', resp.data)
+        return resp.data['pending_token']
+
+    def _verify(self, pending_token, otp=None, backup_code=None):
+        payload = {'pending_token': pending_token}
+        if otp is not None:
+            payload['otp'] = otp
+        if backup_code is not None:
+            payload['backup_code'] = backup_code
+        return self.api.post(
+            '/api/v1/auth/verify-2fa/', payload, format='json'
+        )
+
+    # ── (1) Enrollment: begin + confirm ──────────────────────────────────────
+
+    def test_enrollment_confirm(self):
+        user = _make_verified_user('enroll.user')
+        self.api.force_authenticate(user)
+
+        resp = self.api.post('/api/v1/auth/2fa/begin/', {}, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        uri = resp.data.get('provisioning_uri', '')
+        self.assertTrue(uri.startswith('otpauth://totp/'),
+                        'begin() must return an otpauth:// provisioning URI')
+
+        secret = uri.split('secret=')[1].split('&')[0]
+        totp = pyotp.TOTP(secret)
+
+        # A wrong code must NOT enable 2FA.
+        bad = self.api.post('/api/v1/auth/2fa/confirm/',
+                            {'otp': self._wrong_otp(totp)}, format='json')
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(TwoFactorConfig.objects.get(user=user).is_enabled)
+
+        # The correct current code enables 2FA and reveals 8 backup codes.
+        good = self.api.post('/api/v1/auth/2fa/confirm/',
+                             {'otp': totp.now()}, format='json')
+        self.assertEqual(good.status_code, status.HTTP_200_OK)
+        codes = good.data.get('backup_codes', [])
+        self.assertEqual(len(codes), 8, 'Exactly 8 backup codes must be issued')
+        for code in codes:
+            self.assertEqual(len(code), 10)
+        self.assertTrue(TwoFactorConfig.objects.get(user=user).is_enabled)
+        self.assertEqual(
+            TwoFactorBackupCode.objects.filter(user=user).count(), 8
+        )
+        self.assertTrue(TwoFactorAuditEvent.objects.filter(
+            actor=user, target=user, action='enabled'
+        ).exists())
+
+    # ── (2) verify-2fa with the correct OTP ──────────────────────────────────
+
+    def test_verify_2fa_correct(self):
+        user = _make_verified_user('totp.user')
+        totp, _codes = self._enable_2fa(user)
+
+        pending = self._pending_login(user)
+
+        # No session may exist before the second factor passes.
+        me = self.api.get('/api/v1/auth/me/')
+        self.assertNotIn('email', me.data)
+
+        # Supply the device identifiers with the verification so the
+        # browser becomes a known device on success.
+        cookie = str(_uuid.uuid4())
+        self.api.cookies['device_id'] = cookie
+
+        resp = self._verify(pending, otp=totp.now())
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data.get('email'), user.email)
+
+        # The session now works.
+        me = self.api.get('/api/v1/auth/me/')
+        self.assertEqual(me.data.get('email'), user.email)
+
+        # The device was registered.
+        self.assertTrue(
+            UserDevice.objects.filter(user=user, cookie_id=cookie).exists(),
+            'A successful 2FA verification with device identifiers must '
+            'register a UserDevice.'
+        )
+
+    # ── (3) verify-2fa with an incorrect OTP ─────────────────────────────────
+
+    def test_verify_2fa_incorrect(self):
+        user = _make_verified_user('wrongotp.user')
+        totp, _codes = self._enable_2fa(user)
+
+        pending = self._pending_login(user)
+        resp = self._verify(pending, otp=self._wrong_otp(totp))
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Still not logged in.
+        me = self.api.get('/api/v1/auth/me/')
+        self.assertNotIn('email', me.data)
+
+    # ── (4) Lockout after 5 wrong OTPs ───────────────────────────────────────
+
+    def test_verify_2fa_lockout(self):
+        user = _make_verified_user('lockout.user')
+        totp, _codes = self._enable_2fa(user)
+
+        pending = self._pending_login(user)
+
+        # Five wrong codes: the first four count, the fifth maxes the
+        # attempt counter out.
+        for _ in range(5):
+            resp = self._verify(pending, otp=self._wrong_otp(totp))
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # A correct code is now locked out.
+        locked = self._verify(pending, otp=totp.now())
+        self.assertEqual(locked.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(locked.data.get('code'), '2fa_locked_out')
+
+        # A further attempt with a correct code fails too — the pending
+        # login is dead.
+        again = self._verify(pending, otp=totp.now())
+        self.assertNotEqual(again.status_code, status.HTTP_200_OK)
+
+        me = self.api.get('/api/v1/auth/me/')
+        self.assertNotIn('email', me.data)
+
+    # ── (5) Backup codes are single-use ──────────────────────────────────────
+
+    def test_backup_code_single_use(self):
+        user = _make_verified_user('backup.user')
+        totp, codes = self._enable_2fa(user)
+
+        # First login: the backup code works.
+        pending = self._pending_login(user)
+        resp = self._verify(pending, backup_code=codes[0])
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data.get('email'), user.email)
+
+        # Fresh login (no device cookie → challenged again).
+        self.api.logout()
+        pending2 = self._pending_login(user)
+
+        # The SAME backup code must not work a second time.
+        resp2 = self._verify(pending2, backup_code=codes[0])
+        self.assertEqual(resp2.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # A different backup code still works (codes are individually
+        # single-use, not session-wide).
+        pending3 = self._pending_login(user)
+        resp3 = self._verify(pending3, backup_code=codes[1])
+        self.assertEqual(resp3.status_code, status.HTTP_200_OK)
+
+    # ── (6) Known device skips the challenge ─────────────────────────────────
+
+    def test_known_device_skip(self):
+        user = _make_verified_user('known.device')
+        totp, _codes = self._enable_2fa(user)
+
+        cookie = _uuid.uuid4()
+        fingerprint = 'fp-known-device-1'
+        UserDevice.objects.create(
+            user=user,
+            cookie_id=cookie,
+            fingerprint_hash=hashlib.sha256(fingerprint.encode()).hexdigest(),
+        )
+
+        self.api.cookies['device_id'] = str(cookie)
+        resp = self._login(user.email, device_fingerprint=fingerprint)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK,
+                        'A known device must get a direct 200 login, '
+                        'no 2FA challenge.')
+        self.assertEqual(resp.data.get('email'), user.email)
+        self.assertNotIn('pending_token', resp.data)
+
+    # ── (7) Unknown device login queues the email ────────────────────────────
+
+    def test_unknown_device_email_queued(self):
+        self._make_email_channel()
+        user = _make_verified_user('plain.user')
+
+        resp = self._login(user.email, device_fingerprint='fp-unknown-9')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data.get('email'), user.email)
+
+        self.assertTrue(
+            NotificationOutbox.objects.filter(
+                event_type='new_device_login',
+                recipient_email=user.email,
+            ).exists(),
+            'A first login from an unknown device must queue a '
+            'new_device_login email to the user.'
+        )
+
+    # ── (8) Staff without 2FA is forced to enroll ────────────────────────────
+
+    def test_staff_forced_enrollment(self):
+        staff = self._make_staff_user()
+        resp = self._login(staff.email)
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resp.data.get('code'), '2fa_enrollment_required')
+
+    # ── (9) Admin reset wipes 2FA and audits ────────────────────────────────
+
+    def test_admin_reset_with_audit(self):
+        admin = self._make_admin()
+        target = _make_verified_user('reset.target')
+        totp, codes = self._enable_2fa(target)
+        self.assertEqual(TwoFactorBackupCode.objects.filter(user=target).count(), 8)
+
+        self.api.force_authenticate(admin)
+        resp = self.api.post(
+            f'/api/v1/admin/users/{target.pk}/2fa/reset/',
+            {'reason': 'User lost their phone'},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        # Config and backup codes are gone.
+        self.assertFalse(TwoFactorConfig.objects.filter(user=target).exists())
+        self.assertFalse(TwoFactorBackupCode.objects.filter(user=target).exists())
+
+        # The reset is audited.
+        audit = TwoFactorAuditEvent.objects.get(action='reset', target=target)
+        self.assertEqual(audit.actor, admin)
+        self.assertEqual(audit.reason, 'User lost their phone')
+
+        # After the reset, the user logs in without a 2FA challenge.
+        self.api.force_authenticate(user=None)
+        self.api.logout()
+        resp = self._login(target.email)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data.get('email'), target.email)
+
+        # An admin cannot reset their own 2FA.
+        self.api.force_authenticate(admin)
+        self_resp = self.api.post(
+            f'/api/v1/admin/users/{admin.pk}/2fa/reset/',
+            {'reason': 'self'},
+            format='json',
+        )
+        self.assertEqual(self_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    # ── (10) SSO (Google) exemption ──────────────────────────────────────────
+
+    def test_sso_exemption(self):
+        self._make_email_channel()
+        # A Google-login user: unusable (SSO) password, verified account.
+        sso = _make_verified_user('google.sso')
+        sso.set_unusable_password()
+        sso.save(update_fields=['password'])
+
+        cookie = str(_uuid.uuid4())
+        device = _twofactor.register_device(
+            sso, cookie, 'fp-sso-1',
+            'Chrome 120 · Windows 11', '127.0.0.1'
+        )
+        self.assertIsNotNone(device)
+        self.assertTrue(
+            UserDevice.objects.filter(user=sso, cookie_id=cookie).exists()
+        )
+
+        # The new-device email is queued exactly like for password users.
+        _twofactor.queue_new_device_email(sso, 'Chrome 120 · Windows 11',
+                                           '127.0.0.1')
+        self.assertTrue(
+            NotificationOutbox.objects.filter(
+                event_type='new_device_login',
+                recipient_email=sso.email,
+            ).exists(),
+            'SSO users must also receive the new-device notification.'
+        )
+
+        # SSO users are never TOTP-gated: no TwoFactorConfig exists for
+        # them, so the LoginView 2FA branch cannot fire (GoogleLoginView
+        # performs no TOTP check of its own).
+        self.assertFalse(
+            TwoFactorConfig.objects.filter(user=sso).exists()
+        )
+
+        # The Google credential serializer accepts an optional
+        # device_fingerprint (used for device tracking on the SSO path).
+        plain = GoogleCredentialSerializer(data={'credential': 'abc'})
+        self.assertTrue(plain.is_valid())
+        self.assertEqual(plain.validated_data.get('device_fingerprint', ''), '')
+
+        with_fp = GoogleCredentialSerializer(data={
+            'credential': 'abc', 'device_fingerprint': 'fp-1',
+        })
+        self.assertTrue(with_fp.is_valid())
+        self.assertEqual(with_fp.validated_data['device_fingerprint'], 'fp-1')
+
+        # A missing credential is still invalid.
+        no_cred = GoogleCredentialSerializer(data={'device_fingerprint': 'fp-1'})
+        self.assertFalse(no_cred.is_valid())
+
+    # ── (11) Disabling 2FA requires the current OTP ─────────────────────────
+
+    def test_disable_requires_otp(self):
+        user = _make_verified_user('disable.user')
+        totp, codes = self._enable_2fa(user)
+        self.api.force_authenticate(user)
+
+        bad = self.api.post('/api/v1/auth/2fa/disable/',
+                            {'otp': self._wrong_otp(totp)}, format='json')
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(TwoFactorConfig.objects.filter(user=user).exists())
+
+        good = self.api.post('/api/v1/auth/2fa/disable/',
+                             {'otp': totp.now()}, format='json')
+        self.assertEqual(good.status_code, status.HTTP_200_OK)
+        self.assertFalse(TwoFactorConfig.objects.filter(user=user).exists())
+        self.assertFalse(TwoFactorBackupCode.objects.filter(user=user).exists())
+        self.assertTrue(TwoFactorAuditEvent.objects.filter(
+            actor=user, target=user, action='disabled'
+        ).exists())
