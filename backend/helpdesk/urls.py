@@ -82,6 +82,15 @@ from .views import (
     FinalizeChunkedUploadView,
     TicketPriorityView,
     AttachmentScanLogListView,
+    TwoFactorVerifyLoginView,
+    TwoFactorBeginView,
+    TwoFactorConfirmView,
+    TwoFactorDisableView,
+    TwoFactorDevicesView,
+    TwoFactorDeviceRevokeView,
+    AdminTwoFactorStatusView,
+    AdminTwoFactorResetView,
+    AdminDeviceDistrustView,
 )
 from drf_spectacular.views import (
     SpectacularAPIView,
@@ -103,6 +112,13 @@ urlpatterns = [
     re_path(r'^auth/reset-password/?$',      ResetPasswordView.as_view(),   name='auth-reset-password'),
     re_path(r'^auth/profile/?$',             UserProfileView.as_view(),     name='auth-profile'),
     re_path(r'^auth/change-password/?$',     ChangePasswordView.as_view(),  name='auth-change-password'),
+    re_path(r'^auth/verify-2fa/?$',          TwoFactorVerifyLoginView.as_view(), name='auth-verify-2fa'),
+    re_path(r'^auth/2fa/begin/?$',           TwoFactorBeginView.as_view(),      name='auth-2fa-begin'),
+    re_path(r'^auth/2fa/confirm/?$',         TwoFactorConfirmView.as_view(),    name='auth-2fa-confirm'),
+    re_path(r'^auth/2fa/disable/?$',         TwoFactorDisableView.as_view(),    name='auth-2fa-disable'),
+    re_path(r'^auth/2fa/devices/?$',          TwoFactorDevicesView.as_view(),    name='auth-2fa-devices'),
+    re_path(r'^auth/2fa/devices/(?P<device_pk>[0-9]+)/revoke/?$',
+            TwoFactorDeviceRevokeView.as_view(),                              name='auth-2fa-device-revoke'),
 
     path('services/', ServiceCategoryList.as_view(), name='service-list'),
 
@@ -141,6 +157,10 @@ urlpatterns = [
     re_path(r'^admin/users/(?P<pk>[0-9]+)/suspend/?$',                  SuspendUserView.as_view(),    name='admin-user-suspend'),
     re_path(r'^admin/users/(?P<pk>[0-9]+)/delete/?$',                   DeleteUserView.as_view(),     name='admin-user-delete'),
     re_path(r'^admin/users/(?P<pk>[0-9]+)/set-superuser/?$',            SetSuperuserView.as_view(),   name='admin-user-set-superuser'),
+    re_path(r'^admin/users/(?P<user_pk>[0-9]+)/2fa/?$',                 AdminTwoFactorStatusView.as_view(),  name='admin-user-2fa'),
+    re_path(r'^admin/users/(?P<user_pk>[0-9]+)/2fa/reset/?$',            AdminTwoFactorResetView.as_view(),    name='admin-user-2fa-reset'),
+    re_path(r'^admin/users/(?P<user_pk>[0-9]+)/devices/(?P<device_pk>[0-9]+)/distrust/?$',
+            AdminDeviceDistrustView.as_view(),                          name='admin-user-device-distrust'),
 
     # Notification channels — test must come before {pk} pattern
     re_path(r'^admin/notifications/channels/?$',               NotificationChannelListCreate.as_view(), name='notification-channel-list'),

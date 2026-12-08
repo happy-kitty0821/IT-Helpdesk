@@ -105,6 +105,9 @@ class LoginSerializer(serializers.Serializer):
 
 class GoogleCredentialSerializer(serializers.Serializer):
     credential = serializers.CharField(trim_whitespace=False)
+    # Optional SHA/plain browser fingerprint (FingerprintJS visitorId)
+    # sent by the frontend so the backend can track known devices.
+    device_fingerprint = serializers.CharField(required=False, allow_blank=True)
 
 
 class ServiceCategorySerializer(serializers.ModelSerializer):

@@ -19,7 +19,7 @@ from .throttling import (
     AuthLoginThrottle, AuthRegisterThrottle, AuthGoogleThrottle,
     TicketCreateThrottle, TicketMessageThrottle, TicketStatusThrottle,
     PublicApiThrottle, AdminUserWriteThrottle, AdminBulkThrottle, ExportThrottle,
-    ChangePasswordThrottle,
+    ChangePasswordThrottle, TwoFactorVerifyThrottle,
 )
 from rest_framework.views import APIView
 
@@ -197,7 +197,80 @@ class LoginView(APIView):
         user = authenticate(request, username=identifier, password=password)
         if user is None:
             return Response({'detail': 'Invalid username/email or password.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # ── Post-password branches: 2FA challenge / device tracking ──────────
+        from .permissions import get_user_roles
+        from .throttling import _get_client_ip
+        from .twofactor import (
+            STAFF_ROLES_FOR_2FA, is_device_known, parse_user_agent,
+            queue_new_device_email, register_device,
+        )
+
+        device_cookie     = request.COOKIES.get('device_id', '')
+        device_fingerprint = request.data.get('device_fingerprint') or ''
+        user_agent        = request.META.get('HTTP_USER_AGENT', '')
+        client_ip         = _get_client_ip(request)
+        has_device_input  = bool(device_cookie or device_fingerprint)
+
+        try:
+            config = user.twofactor_config
+        except Exception:
+            config = None
+
+        if config is not None and config.is_enabled:
+            # 2FA is active — no session until the second factor passes
+            # (unless the browser is a recognised device).
+            if is_device_known(user, device_cookie, device_fingerprint):
+                login(request, user)
+                register_device(user, device_cookie, device_fingerprint,
+                                user_agent, client_ip)
+                from django.utils import timezone as _tz
+                from .models import TwoFactorConfig
+                TwoFactorConfig.objects.filter(pk=config.pk).update(
+                    last_verified_at=_tz.now()
+                )
+                return Response(UserSerializer(user).data)
+
+            from .models import TwoFactorPendingLogin
+            raw_token = TwoFactorPendingLogin.create_for_user(user)
+            return Response(
+                {
+                    'code':          '2fa_required',
+                    'pending_token': raw_token,
+                    'detail':        'Enter the 6-digit code from your authenticator app.',
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        # 2FA not enabled for this user.
+        device_was_known = has_device_input and is_device_known(
+            user, device_cookie, device_fingerprint
+        )
         login(request, user)
+        if has_device_input:
+            register_device(user, device_cookie, device_fingerprint,
+                           user_agent, client_ip)
+        if has_device_input and not device_was_known:
+            queue_new_device_email(
+                user, parse_user_agent(user_agent), client_ip
+            )
+
+        # Staff members must enroll in 2FA before proceeding.  The session
+        # is established first so the inline enrollment wizard (which calls
+        # authenticated endpoints) works; the frontend keeps the user on the
+        # wizard until 2FA is confirmed.
+        if get_user_roles(user).intersection(STAFF_ROLES_FOR_2FA):
+            return Response(
+                {
+                    'code':   '2fa_enrollment_required',
+                    'detail': (
+                        'Two-factor authentication is required for staff '
+                        'accounts. Please set it up now to continue.'
+                    ),
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         return Response(UserSerializer(user).data)
 
 class LogoutView(APIView):
@@ -305,6 +378,27 @@ class GoogleLoginView(APIView):
         if picture:
             from .models import UserProfile
             UserProfile.objects.filter(user=user).update(avatar_url=picture)
+
+        # Device tracking for SSO users: register the browser and notify on
+        # unknown devices.  SSO users are exempt from TOTP (no TwoFactorConfig
+        # gate applies here — Google already performed its own 2FA).
+        from .throttling import _get_client_ip
+        from .twofactor import (
+            is_device_known, parse_user_agent, queue_new_device_email,
+            register_device,
+        )
+        device_cookie      = request.COOKIES.get('device_id', '')
+        device_fingerprint = serializer.validated_data.get('device_fingerprint') or ''
+        user_agent         = request.META.get('HTTP_USER_AGENT', '')
+        client_ip          = _get_client_ip(request)
+        if device_cookie or device_fingerprint:
+            device_known = is_device_known(user, device_cookie, device_fingerprint)
+            register_device(user, device_cookie, device_fingerprint,
+                            user_agent, client_ip)
+            if not device_known:
+                queue_new_device_email(
+                    user, parse_user_agent(user_agent), client_ip
+                )
 
         login(request, user, backend='helpdesk.authentication.EmailOrUsernameBackend')
         return Response(UserSerializer(user).data)
@@ -4736,6 +4830,320 @@ class ChangePasswordView(APIView):
             {'detail': 'Password changed successfully.'},
             status=status.HTTP_200_OK,
         )
+
+
+# ---------------------------------------------------------------------------
+# Two-factor authentication — login verification, enrollment, devices
+# ---------------------------------------------------------------------------
+
+def _device_context_data(request):
+    """Common device identifiers/UA/IP for 2FA views."""
+    from .throttling import _get_client_ip
+    return {
+        'device_cookie':     request.COOKIES.get('device_id', ''),
+        'device_fingerprint': (request.data.get('device_fingerprint')
+                               if hasattr(request, 'data') else None) or '',
+        'user_agent':        request.META.get('HTTP_USER_AGENT', ''),
+        'client_ip':         _get_client_ip(request),
+    }
+
+
+@method_decorator(csrf_protect, name='dispatch')
+class TwoFactorVerifyLoginView(APIView):
+    """
+    POST /api/v1/auth/verify-2fa/
+         { "pending_token": "...", "otp": "123456" }  — or  "backup_code": "..."
+
+    Consumes a pending login created by LoginView when a 2FA-enrolled user
+    signs in from an unknown device.  On success the session is
+    established and the device is registered as known.
+    """
+    authentication_classes = ()
+    permission_classes = (permissions.AllowAny,)
+    throttle_classes = (TwoFactorVerifyThrottle,)
+
+    def post(self, request):
+        from .models import TwoFactorConfig, TwoFactorPendingLogin
+        from .twofactor import (
+            register_device, verify_backup_code, verify_totp,
+        )
+
+        pending_token = (request.data.get('pending_token') or '').strip()
+        otp           = (request.data.get('otp') or '').strip()
+        backup_code   = (request.data.get('backup_code') or '').strip()
+        if not pending_token or (not otp and not backup_code):
+            return Response(
+                {'detail': 'A pending token and either an OTP or a backup code are required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            pending = TwoFactorPendingLogin.consume(pending_token)
+        except ValueError as exc:
+            message = str(exc)
+            if 'Too many' in message:
+                return Response(
+                    {
+                        'code':   '2fa_locked_out',
+                        'detail': 'Too many incorrect codes. Please sign in again with your password.',
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            return Response(
+                {'code': '2fa_invalid_pending', 'detail': message},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = pending.user
+        if otp:
+            factor_ok = verify_totp(user, otp)
+        else:
+            factor_ok = verify_backup_code(user, backup_code)
+        if not factor_ok:
+            # Record the failure without deleting the row; once the attempt
+            # counter reaches the cap the NEXT request is locked out.
+            if pending.attempts + 1 >= TwoFactorPendingLogin.MAX_ATTEMPTS:
+                pending.attempts = TwoFactorPendingLogin.MAX_ATTEMPTS
+                pending.save(update_fields=['attempts'])
+            else:
+                pending.attempts += 1
+                pending.save(update_fields=['attempts'])
+            return Response(
+                {'detail': 'Incorrect code. Please try again.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pending.delete()
+        login(request, user)
+        ctx = _device_context_data(request)
+        if ctx['device_cookie'] or ctx['device_fingerprint']:
+            register_device(user, ctx['device_cookie'],
+                            ctx['device_fingerprint'], ctx['user_agent'],
+                            ctx['client_ip'])
+        from django.utils import timezone as _tz
+        TwoFactorConfig.objects.filter(user=user).update(
+            last_verified_at=_tz.now()
+        )
+        return Response(UserSerializer(user).data)
+
+
+class TwoFactorBeginView(APIView):
+    """
+    POST /api/v1/auth/2fa/begin/
+
+    Authenticated.  Starts (or restarts) TOTP enrollment and returns the
+    otpauth:// provisioning URI (the secret travels inside the URI).
+    """
+    def post(self, request):
+        from .twofactor import begin_enrollment
+
+        provisioning_uri = begin_enrollment(request.user)
+        return Response({'provisioning_uri': provisioning_uri},
+                        status=status.HTTP_200_OK)
+
+
+class TwoFactorConfirmView(APIView):
+    """
+    POST /api/v1/auth/2fa/confirm/  { "otp": "123456" }
+
+    Authenticated.  On a valid code, enables 2FA and returns the 8
+    plaintext backup codes — the ONLY place they are ever shown.
+    """
+    def post(self, request):
+        from .twofactor import audit, confirm_enrollment
+
+        otp = (request.data.get('otp') or '').strip()
+        if not otp:
+            return Response({'detail': 'A 6-digit code from your authenticator app is required.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        codes = confirm_enrollment(request.user, otp)
+        if codes is None:
+            return Response({'detail': 'That code is incorrect or 2FA is already enabled.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        audit(request.user, request.user, 'enabled', 'Self-enrolled via profile')
+        return Response({'backup_codes': codes}, status=status.HTTP_200_OK)
+
+
+class TwoFactorDisableView(APIView):
+    """
+    POST /api/v1/auth/2fa/disable/  { "otp": "123456" }
+
+    Authenticated.  Requires a valid current OTP before 2FA is removed.
+    """
+    def post(self, request):
+        from .twofactor import audit, disable_2fa, verify_totp
+
+        otp = (request.data.get('otp') or '').strip()
+        if not otp:
+            return Response({'detail': 'A current 6-digit code is required to disable 2FA.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not verify_totp(request.user, otp):
+            return Response({'detail': 'That code is incorrect.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        disable_2fa(request.user)
+        audit(request.user, request.user, 'disabled', 'self-disabled')
+        return Response({'detail': 'Two-factor authentication has been disabled.'},
+                        status=status.HTTP_200_OK)
+
+
+def _serialize_device(device):
+    return {
+        'id':                  device.pk,
+        'user_agent_summary':  device.user_agent_summary,
+        'ip_address':          device.ip_address,
+        'first_seen':          device.first_seen,
+        'last_seen':           device.last_seen,
+        'is_revoked':          device.is_revoked,
+    }
+
+
+class TwoFactorDevicesView(APIView):
+    """
+    GET /api/v1/auth/2fa/devices/
+
+    Authenticated.  Lists the current user's registered devices.
+    """
+    def get(self, request):
+        from .models import UserDevice
+
+        devices = UserDevice.objects.filter(user=request.user)
+        return Response(
+            {'devices': [_serialize_device(d) for d in devices]},
+            status=status.HTTP_200_OK,
+        )
+
+
+class TwoFactorDeviceRevokeView(APIView):
+    """
+    POST /api/v1/auth/2fa/devices/<device_pk>/revoke/
+
+    Authenticated.  Lets a user distrust one of their own devices.
+    """
+    def post(self, request, device_pk):
+        from .models import UserDevice
+        from .twofactor import audit
+
+        try:
+            device = UserDevice.objects.get(pk=device_pk, user=request.user)
+        except UserDevice.DoesNotExist:
+            return Response({'detail': 'Device not found.'},
+                            status=status.HTTP_404_NOT_FOUND)
+        device.is_revoked = True
+        device.save(update_fields=['is_revoked'])
+        audit(request.user, request.user, 'device_revoked', 'Revoked by owner')
+        return Response({'detail': 'Device has been removed from your trusted devices.'},
+                        status=status.HTTP_200_OK)
+
+
+# ---------------------------------------------------------------------------
+# Two-factor authentication — admin management
+# ---------------------------------------------------------------------------
+
+class AdminTwoFactorStatusView(APIView):
+    """
+    GET /api/v1/admin/users/<user_pk>/2fa/
+
+    Administrator.  Returns the target user's 2FA state and registered
+    devices.
+    """
+    permission_classes = (IsAdministrator,)
+
+    def get(self, request, user_pk):
+        from django.contrib.auth import get_user_model as _gum
+        from .models import TwoFactorConfig, UserDevice
+
+        User = _gum()
+        try:
+            user = User.objects.get(pk=user_pk)
+        except User.DoesNotExist:
+            return Response({'detail': 'User not found.'},
+                            status=status.HTTP_404_NOT_FOUND)
+        try:
+            config = user.twofactor_config
+            twofa = {
+                'is_enabled':       config.is_enabled,
+                'confirmed_at':     config.confirmed_at,
+                'last_verified_at': config.last_verified_at,
+            }
+        except TwoFactorConfig.DoesNotExist:
+            twofa = {
+                'is_enabled':       False,
+                'confirmed_at':     None,
+                'last_verified_at': None,
+            }
+        devices = UserDevice.objects.filter(user=user)
+        return Response(
+            {**twofa, 'devices': [_serialize_device(d) for d in devices]},
+            status=status.HTTP_200_OK,
+        )
+
+
+class AdminTwoFactorResetView(APIView):
+    """
+    POST /api/v1/admin/users/<user_pk>/2fa/reset/  { "reason": "..." }
+
+    Administrator.  Disables the target user's 2FA and wipes their 2FA
+    data.  A reason is mandatory; admins cannot reset their own 2FA.
+    """
+    throttle_classes = (AdminUserWriteThrottle,)
+    permission_classes = (IsAdministrator,)
+
+    def post(self, request, user_pk):
+        from django.contrib.auth import get_user_model as _gum
+        from .twofactor import audit, disable_2fa
+
+        reason = (request.data.get('reason') or '').strip()
+        if not reason:
+            return Response({'detail': 'A reason is required to reset a user\'s 2FA.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if int(user_pk) == request.user.pk:
+            return Response({'detail': 'You cannot reset your own 2FA.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        User = _gum()
+        try:
+            user = User.objects.get(pk=user_pk)
+        except User.DoesNotExist:
+            return Response({'detail': 'User not found.'},
+                            status=status.HTTP_404_NOT_FOUND)
+
+        disable_2fa(user)
+        audit(request.user, user, 'reset', reason)
+        return Response({'detail': 'Two-factor authentication has been reset for this user.'},
+                        status=status.HTTP_200_OK)
+
+
+class AdminDeviceDistrustView(APIView):
+    """
+    POST /api/v1/admin/users/<user_pk>/devices/<device_pk>/distrust/
+
+    Administrator.  Revokes a user's registered device so it is
+    challenged again at the next login.
+    """
+    throttle_classes = (AdminUserWriteThrottle,)
+    permission_classes = (IsAdministrator,)
+
+    def post(self, request, user_pk, device_pk):
+        from django.contrib.auth import get_user_model as _gum
+        from .models import UserDevice
+        from .twofactor import audit
+
+        User = _gum()
+        try:
+            user = User.objects.get(pk=user_pk)
+        except User.DoesNotExist:
+            return Response({'detail': 'User not found.'},
+                            status=status.HTTP_404_NOT_FOUND)
+        try:
+            device = UserDevice.objects.get(pk=device_pk, user=user)
+        except UserDevice.DoesNotExist:
+            return Response({'detail': 'Device not found.'},
+                            status=status.HTTP_404_NOT_FOUND)
+        device.is_revoked = True
+        device.save(update_fields=['is_revoked'])
+        audit(request.user, user, 'device_revoked', 'Revoked via admin UI')
+        return Response({'detail': 'Device has been distrusted.'},
+                        status=status.HTTP_200_OK)
 
 
 # ---------------------------------------------------------------------------

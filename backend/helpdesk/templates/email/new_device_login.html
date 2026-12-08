@@ -1,0 +1,59 @@
+{% extends "email/base.html" %}
+
+{% block title %}New sign-in to your IIC Helpdesk account{% endblock %}
+
+{% block heading %}New device sign-in detected{% endblock %}
+
+{% block header_meta %}
+  <p style="margin:10px 0 0;color:#bfdbfe;font-size:.86rem;line-height:1.5;">
+    A sign-in from an unrecognised device or browser
+  </p>
+{% endblock %}
+
+{% block body %}
+  <p style="margin:0 0 18px;color:#1e293b;font-size:.97rem;font-weight:600;">
+    Hi {{ user_name }},
+  </p>
+  <p style="margin:0 0 16px;color:#475569;line-height:1.7;font-size:.93rem;">
+    We detected a new sign-in to your IIC IT Helpdesk account from a device
+    or browser we haven't seen before.
+  </p>
+
+  <table width="100%" cellpadding="0" cellspacing="0"
+         style="background:#f1f5f9;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:24px;">
+    <tr><td style="padding:14px 18px;">
+      <p style="margin:0 0 6px;font-size:.86rem;color:#1e293b;line-height:1.6;">
+        <strong>Device:</strong> {{ device_summary|default:'Unknown browser/device' }}
+      </p>
+      <p style="margin:0 0 6px;font-size:.86rem;color:#1e293b;line-height:1.6;">
+        <strong>Time:</strong> {{ login_time }}
+      </p>
+      <p style="margin:0;font-size:.86rem;color:#1e293b;line-height:1.6;">
+        <strong>IP address:</strong> {{ ip_address|default:'unknown' }}
+      </p>
+    </td></tr>
+  </table>
+
+  <p style="margin:0 0 16px;color:#475569;line-height:1.7;font-size:.93rem;">
+    If this was you, no action is needed — the device has been added to your
+    sign-in history.
+  </p>
+  <p style="margin:0 0 28px;color:#475569;line-height:1.7;font-size:.93rem;">
+    If this <strong>wasn't you</strong>, change your password immediately and
+    contact the IT &amp; NOC department.
+  </p>
+
+  <p style="margin:0 0 32px;text-align:center;">
+    <a href="{{ helpdesk_url }}/profile"
+       style="display:inline-block;background:#234395;color:#ffffff;
+              font-size:.95rem;font-weight:700;padding:14px 34px;
+              border-radius:10px;text-decoration:none;letter-spacing:.01em;">
+      Review my security settings
+    </a>
+  </p>
+
+  <p style="margin:0;color:#94a3b8;font-size:.8rem;line-height:1.6;">
+    If the button doesn't work, copy and paste this URL into your browser:<br>
+    <a href="{{ helpdesk_url }}/profile" style="color:#234395;word-break:break-all;">{{ helpdesk_url }}/profile</a>
+  </p>
+{% endblock %}
