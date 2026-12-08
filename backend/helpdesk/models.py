@@ -411,6 +411,7 @@ class EmailTemplate(models.Model):
         EMAIL_VERIFICATION = 'email_verification', 'Email Verification'
         PASSWORD_RESET = 'password_reset', 'Password Reset'
         ATTACHMENT_SCAN_FAILED = 'attachment_scan_failed', 'Attachment Scan — Infected File Alert'
+        NEW_DEVICE_LOGIN = 'new_device_login', 'New Device Login'
 
     event_type = models.CharField(max_length=30, choices=EventType.choices)
     name = models.CharField(max_length=200)
@@ -1470,6 +1471,260 @@ class PasswordResetToken(models.Model):
             )
             raise ValueError('Reset link has expired. Please request a new one.')
         return token
+
+
+# ---------------------------------------------------------------------------
+# Two-factor authentication & known-device tracking
+# ---------------------------------------------------------------------------
+
+class TwoFactorConfig(models.Model):
+    """
+    Per-user TOTP configuration.
+
+    The TOTP secret is stored Fernet-encrypted (see helpdesk.twofactor) —
+    the plaintext base32 secret is never persisted or logged.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='twofactor_config',
+    )
+    totp_secret = models.CharField(
+        max_length=512,
+        help_text='Fernet-encrypted TOTP secret; plaintext never stored.',
+    )
+    is_enabled = models.BooleanField(default=False)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    last_verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Two-factor configuration'
+        verbose_name_plural = 'Two-factor configurations'
+
+    def __str__(self):
+        state = 'enabled' if self.is_enabled else 'pending'
+        return f'{self.user} — 2FA {state}'
+
+
+class TwoFactorBackupCode(models.Model):
+    """
+    A single-use recovery code.  Only the SHA-256 hex digest of the
+    10-character alphanumeric code is stored.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='twofactor_backup_codes',
+    )
+    code = models.CharField(
+        max_length=64,
+        help_text='SHA-256 hex digest of the recovery code.',
+    )
+    is_used = models.BooleanField(default=False)
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('-id',)
+        verbose_name = 'Two-factor backup code'
+        verbose_name_plural = 'Two-factor backup codes'
+        indexes = [
+            models.Index(fields=['user', 'is_used']),
+        ]
+
+    def __str__(self):
+        return f'BackupCode({self.user}, used={self.is_used})'
+
+    @staticmethod
+    def hash_code(raw_code: str) -> str:
+        return hashlib.sha256(raw_code.encode()).hexdigest()
+
+
+class TwoFactorPendingLogin(models.Model):
+    """
+    Short-lived, hashed token representing a login that has passed the
+    first factor (password) but still awaits the TOTP code.
+
+    Security properties (mirrors PasswordResetToken):
+    - Only the SHA-256 digest of a 64-hex-char random token is stored.
+    - Expires after 5 minutes.
+    - At most one pending login per user; new ones replace old ones.
+    - Verification attempts are capped at 5 per token.
+    """
+
+    MAX_ATTEMPTS = 5
+    EXPIRY_MINUTES = 5
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='twofactor_pending_logins',
+    )
+    token_hash = models.CharField(
+        max_length=64,
+        unique=True,
+        help_text='SHA-256 hex digest. Raw token is never stored.',
+    )
+    expires_at = models.DateTimeField(db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at',)
+        verbose_name = 'Two-factor pending login'
+        verbose_name_plural = 'Two-factor pending logins'
+
+    def __str__(self):
+        return f'Pending2FA({self.user}, expires {self.expires_at})'
+
+    @classmethod
+    def _hash(cls, raw_token: str) -> str:
+        return hashlib.sha256(raw_token.encode()).hexdigest()
+
+    def save(self, *args, **kwargs):
+        if not self.expires_at:
+            self.expires_at = timezone.now() + timezone.timedelta(
+                minutes=self.EXPIRY_MINUTES
+            )
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def create_for_user(cls, user) -> str:
+        """
+        Delete any existing pending logins for the user, generate a new
+        token, return the raw token.  The raw token MUST NOT be stored
+        or logged anywhere.
+        """
+        cls.objects.filter(user=user).delete()
+        raw = secrets.token_hex(32)
+        cls.objects.create(user=user, token_hash=cls._hash(raw))
+        return raw
+
+    @classmethod
+    def consume(cls, raw_token: str):
+        """
+        Look up by hash and validate; return the instance when the token
+        is valid and attempts remain.  Every failed verification attempt
+        increments the counter; once 5 attempts are used the token is
+        dead.  Raises ValueError with a generic message on any failure.
+        """
+        import logging
+        _log = logging.getLogger(__name__)
+
+        try:
+            token = cls.objects.select_related('user').get(
+                token_hash=cls._hash(raw_token)
+            )
+        except cls.DoesNotExist:
+            raise ValueError('Verification session is invalid or has expired.')
+
+        if timezone.now() >= token.expires_at:
+            token.delete()
+            raise ValueError('Verification session is invalid or has expired.')
+
+        if token.attempts >= cls.MAX_ATTEMPTS:
+            token.delete()
+            _log.warning(
+                'TwoFactorPendingLogin.consume: attempt limit reached (pk=%s)',
+                token.pk,
+            )
+            raise ValueError('Too many incorrect codes. Please sign in again.')
+
+        return token
+
+    def record_failed_attempt(self):
+        """Increment and persist the attempt counter; delete the token
+        once the limit is reached."""
+        self.attempts += 1
+        if self.attempts >= self.MAX_ATTEMPTS:
+            self.delete()
+        else:
+            self.save(update_fields=['attempts'])
+
+
+class UserDevice(models.Model):
+    """
+    A recognised device/browser for a user, keyed by the HttpOnly
+    ``device_id`` cookie set by DeviceCookieMiddleware.  An optional
+    fingerprint_hash (SHA-256 of the FingerprintJS visitorId) lets the
+    backend detect the same browser across cookie loss.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='devices',
+    )
+    cookie_id = models.UUIDField(default=uuid.uuid4, db_index=True)
+    fingerprint_hash = models.CharField(
+        max_length=64, blank=True, db_index=True,
+        help_text='SHA-256 hex of FingerprintJS visitorId',
+    )
+    user_agent_summary = models.CharField(max_length=100, blank=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    first_seen = models.DateTimeField(auto_now_add=True)
+    last_seen = models.DateTimeField(auto_now=True)
+    is_revoked = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ('-last_seen',)
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user', 'cookie_id'],
+                name='uniq_user_device_cookie',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.user} — {self.user_agent_summary or self.cookie_id}'
+
+
+class TwoFactorAuditEvent(models.Model):
+    """Immutable log of every 2FA enable / disable / reset / device
+    revocation, following the RoleAuditEvent pattern."""
+
+    ACTION_ENABLED = 'enabled', 'Enabled'
+    ACTION_DISABLED = 'disabled', 'Disabled'
+    ACTION_RESET = 'reset', 'Reset'
+    ACTION_DEVICE_REVOKED = 'device_revoked', 'Device revoked'
+    ACTION_CHOICES = [
+        ACTION_ENABLED,
+        ACTION_DISABLED,
+        ACTION_RESET,
+        ACTION_DEVICE_REVOKED,
+    ]
+
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='twofactor_audit_actions',
+    )
+    target = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='twofactor_audit_events',
+    )
+    action = models.CharField(max_length=20, choices=ACTION_CHOICES)
+    reason = models.CharField(max_length=500, blank=True, default='')
+    timestamp = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-timestamp',)
+        verbose_name = 'Two-factor audit event'
+        verbose_name_plural = 'Two-factor audit events'
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise PermissionError("TwoFactorAuditEvent records are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PermissionError("TwoFactorAuditEvent records cannot be deleted.")
+
+    def __str__(self):
+        return f'{self.timestamp} {self.actor} → {self.target}: {self.action}'
 
 
 # ---------------------------------------------------------------------------

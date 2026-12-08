@@ -1,4 +1,9 @@
-﻿class MediaCoopMiddleware:
+﻿import uuid
+
+from django.conf import settings
+
+
+class MediaCoopMiddleware:
     """
     Remove Cross-Origin-Opener-Policy from media file responses.
 
@@ -107,4 +112,37 @@ class SecurityHeadersMiddleware:
         response.headers.setdefault(
             'Content-Security-Policy', self._CSP
         )
+        return response
+
+
+class DeviceCookieMiddleware:
+    """
+    Issue a long-lived HttpOnly ``device_id`` cookie to authenticated users
+    hitting the auth API.  The cookie value is later stored on a UserDevice
+    row so the backend can recognise known browsers and challenge unknown
+    ones with a 2FA code (new-device login alerts).
+
+    Only set when the user is authenticated and does not already have the
+    cookie, on /api/v1/auth/ paths.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        if (
+            request.path.startswith('/api/v1/auth/')
+            and getattr(request, 'user', None)
+            and request.user.is_authenticated
+            and not request.COOKIES.get('device_id')
+        ):
+            response.set_cookie(
+                'device_id',
+                str(uuid.uuid4()),
+                max_age=365 * 24 * 3600,
+                httponly=True,
+                secure=not settings.DEBUG,
+                samesite='Lax',
+            )
         return response

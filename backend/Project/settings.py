@@ -38,6 +38,12 @@ ALLOWED_REGISTRATION_DOMAINS = tuple(
 )
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get('GOOGLE_OAUTH_CLIENT_ID', '')
 
+# Fernet key (base64) used to encrypt TOTP secrets at rest.  When unset, a
+# key is derived deterministically from DJANGO_SECRET_KEY (see
+# helpdesk.twofactor._encryption_key).  Generate a dedicated key with:
+#   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+TWOFACTOR_ENC_KEY = os.environ.get('TWOFACTOR_ENC_KEY', '')
+
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -62,6 +68,7 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'Project.middleware.MediaCoopMiddleware',
     'Project.middleware.SecurityHeadersMiddleware',
+    'Project.middleware.DeviceCookieMiddleware',
 ]
 
 X_FRAME_OPTIONS = 'SAMEORIGIN'
