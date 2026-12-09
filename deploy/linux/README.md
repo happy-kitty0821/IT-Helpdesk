@@ -1,27 +1,48 @@
 # Linux Server Deployment — IIC IT Helpdesk
 
-## Architecture
+## Architecture (LXC / LAN deployment)
 
 ```
-Internet → Cloudflare edge → cloudflared → Next.js :3000 → Django :8000
-                                                           ↓
-                                                      Gunicorn gthread
-                                                           ↓
-                                                   PostgreSQL / SQLite
-                                                           ↓
-                                                      Redis :6379
-                                                           ↓
-                                             Celery worker + beat
+LAN devices → Nginx :80 (HTTP, all interfaces)
+                   ├── /_next/static/ → disk
+                   ├── /api/          → Django/Gunicorn :8000 (loopback)
+                   ├── /media/        → Django (auth check) → X-Accel-Redirect
+                   └── /             → Next.js :3000 (loopback)
+                                            ↓
+                                       Redis :6379
+                                            ↓
+                                  Celery worker + beat
 ```
 
-**Optional Nginx layer** (recommended for production without Cloudflare Tunnel):
+**TLS / HTTPS** is not configured by default. The application runs on
+plain HTTP port 80, accessible from any device on the LAN. Add TLS
+after go-live with `certbot --nginx` (see bottom of this file).
 
+---
+
+## Quick start (automated)
+
+```bash
+# 1. Clone the repo (or copy deploy.sh to the server)
+git clone https://github.com/happy-kitty0821/IT-Helpdesk.git /var/www/iic-app
+cd /var/www/iic-app
+
+# 2. Fill in the environment file
+cp backend/.env.example backend/.env
+nano backend/.env   # set DJANGO_SECRET_KEY, DJANGO_ALLOWED_HOSTS, DATABASE_URL, etc.
+
+# 3. Run the deployment script (as root)
+bash deploy/linux/deploy.sh
 ```
-Internet → Nginx :443 (TLS, static, X-Accel-Redirect)
-                  ├── /_next/static/  → disk (instant, cached)
-                  ├── /api/           → Django :8000
-                  ├── /media/         → Django :8000 (auth check) → X-Accel-Redirect
-                  └── /              → Next.js :3000
+
+Re-deploy after a git pull:
+```bash
+bash deploy/linux/deploy.sh --update
+```
+
+Skip frontend build (backend-only re-deploy):
+```bash
+bash deploy/linux/deploy.sh --update --skip-frontend
 ```
 
 ---

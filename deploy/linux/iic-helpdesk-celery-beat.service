@@ -7,16 +7,16 @@
 #   • deliver_notification_outbox every 2 minutes
 #
 # IMPORTANT: run exactly ONE beat process per deployment.
-#            Multiple beat instances will fire duplicate tasks.
+#
+# LXC / single-user deployment: no separate application user.
 #
 # INSTALL
-# ───────
-#   sudo cp iic-helpdesk-celery-beat.service /etc/systemd/system/
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now iic-helpdesk-celery-beat
+#   cp iic-helpdesk-celery-beat.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now iic-helpdesk-celery-beat
 #
 # VIEW LOGS
-#   sudo journalctl -u iic-helpdesk-celery-beat -f
+#   journalctl -u iic-helpdesk-celery-beat -f
 # =============================================================================
 
 [Unit]
@@ -28,9 +28,6 @@ Wants=iic-helpdesk-backend.service
 
 [Service]
 Type=simple
-
-User=iicapp
-Group=iicapp
 
 WorkingDirectory=/var/www/iic-app/backend
 EnvironmentFile=/var/www/iic-app/backend/.env

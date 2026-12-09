@@ -4,14 +4,15 @@
 # Handles: file attachment scanning, email delivery, SLA overdue checks,
 #          auto-close, and notification outbox retries.
 #
+# LXC / single-user deployment: no separate application user.
+#
 # INSTALL
-# ───────
-#   sudo cp iic-helpdesk-celery-worker.service /etc/systemd/system/
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now iic-helpdesk-celery-worker
+#   cp iic-helpdesk-celery-worker.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now iic-helpdesk-celery-worker
 #
 # VIEW LOGS
-#   sudo journalctl -u iic-helpdesk-celery-worker -f
+#   journalctl -u iic-helpdesk-celery-worker -f
 # =============================================================================
 
 [Unit]
@@ -24,9 +25,6 @@ Wants=iic-helpdesk-backend.service
 [Service]
 Type=simple
 
-User=iicapp
-Group=iicapp
-
 WorkingDirectory=/var/www/iic-app/backend
 EnvironmentFile=/var/www/iic-app/backend/.env
 
@@ -35,8 +33,6 @@ ExecStart=/var/www/iic-app/backend/venv/bin/celery \
     --loglevel=info \
     --concurrency=2
 
-# Celery workers handle the SIGTERM shutdown signal themselves.
-# Give them up to 30 s to finish in-flight tasks before force-kill.
 KillSignal=SIGTERM
 TimeoutStopSec=30
 
