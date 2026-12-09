@@ -75,6 +75,7 @@ function NewTicketForm() {
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState<{ reference: string } | null>(null);
 
+  const [holidayLabel, setHolidayLabel] = useState<string | null>(null);
   // Form settings from admin
   const [fs, setFs] = useState<FormSettings>(DEFAULT_FORM_SETTINGS);
 
@@ -105,6 +106,22 @@ function NewTicketForm() {
         }
       } catch { /* keep defaults */ }
 
+
+      // Fetch holiday info — best-effort, reuses the public site-settings endpoint
+      try {
+        const siteRes = await fetch("/api/v1/settings/site/", { cache: "no-store" });
+        if (siteRes.ok && mounted) {
+          const siteData = await siteRes.json() as { holidays?: { label: string; start: string; end: string }[] };
+          if (Array.isArray(siteData.holidays)) {
+            const nstOffset = (5 * 60 + 45) * 60 * 1000;
+            const today = new Date(Date.now() + nstOffset).toISOString().slice(0, 10);
+            const active = siteData.holidays.find(
+              (h) => h.start && h.end && h.start <= today && today <= h.end
+            );
+            if (active && mounted) setHolidayLabel(active.label);
+          }
+        }
+      } catch { /* holiday check is best-effort */ }
       // Pre-select from ?service=slug
       const serviceSlug = new URLSearchParams(window.location.search).get("service");
       if (serviceSlug) {
@@ -285,6 +302,22 @@ function NewTicketForm() {
 
             {generalError && (
               <p className="form-message" role="alert">{generalError}</p>
+            )}
+
+            {/* Holiday notice — fetched server-side by the parent; passed as a prop */}
+            {holidayLabel && (
+              <div style={{
+                display: "flex", gap: 10, alignItems: "flex-start",
+                background: "#fef3c7", border: "1px solid #fcd34d",
+                borderRadius: 10, padding: "12px 14px", marginBottom: 4,
+              }}>
+                <span style={{ fontSize: "1.1rem", flexShrink: 0 }} aria-hidden="true">🏖️</span>
+                <p style={{ margin: 0, fontSize: ".84rem", color: "#78350f", lineHeight: 1.6 }}>
+                  <strong>College is currently closed</strong> — {holidayLabel}.
+                  You can still submit your request and our team will respond when
+                  normal operations resume.
+                </p>
+              </div>
             )}
 
             <form className="ticket-form" onSubmit={handleSubmit} noValidate>

@@ -1843,6 +1843,24 @@ class SiteSettings(models.Model):
         ),
     )
 
+    # ── Holidays / closures ─────────────────────────────────────────────────
+    # Stored as a JSON array of date-range objects:
+    #   [{"label": "Dashain Break", "start": "2026-10-02", "end": "2026-10-15"}, ...]
+    # start and end are ISO date strings (YYYY-MM-DD), inclusive.
+    # During a holiday period:
+    #   - The homepage shows a "College closed" banner instead of the normal open/closed indicator.
+    #   - Ticket submission shows a "reduced response time" notice.
+    #   - SLA stale-ticket alerting is suspended (no overdue emails until reopening).
+    holidays = models.JSONField(
+        default=list,
+        blank=True,
+        help_text=(
+            'College closure periods as a JSON array: '
+            '[{"label": "...", "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}, ...]. '
+            'Dates are inclusive. SLA alerts and overdue checks are paused during these periods.'
+        ),
+    )
+
     # ── Additional notes shown on the contact page ──────────────────────────
     walk_in_note = models.TextField(
         blank=True, default='',

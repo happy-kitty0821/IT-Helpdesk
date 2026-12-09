@@ -24,12 +24,14 @@ interface TicketFormSettings {
 }
 
 interface OfficeHourRow { day: string; hours: string; }
+interface HolidayRow   { label: string; start: string; end: string; }
 
 interface SiteSettings {
   support_email:         string;
   office_location:       string;
   office_phone:          string;
   office_hours:          OfficeHourRow[];
+  holidays:              HolidayRow[];
   walk_in_note:          string;
   accessibility_note:    string;
   account_recovery_note: string;
@@ -86,6 +88,7 @@ const SITE_DEFAULTS: SiteSettings = {
     { day: "Friday",    hours: "10:00 AM – 4:00 PM" },
     { day: "Saturday",  hours: "Closed" },
   ],
+  holidays:              [],
   walk_in_note:          "Walk-in support is available during office hours for urgent device issues, hardware drop-offs, and ID card replacements.",
   accessibility_note:    "",
   account_recovery_note: "If you are locked out of your IIC college account, please visit us in person with a valid college ID.",
@@ -379,6 +382,27 @@ export default function SettingsPage() {
     }));
   }
 
+  // ── Holiday helpers ───────────────────────────────────────────────────────
+  function addHoliday() {
+    setSiteSettings((prev) => ({
+      ...prev,
+      holidays: [...(prev.holidays ?? []), { label: "", start: "", end: "" }],
+    }));
+  }
+  function updateHoliday(i: number, key: keyof HolidayRow, value: string) {
+    setSiteSettings((prev) => {
+      const rows = [...(prev.holidays ?? [])];
+      rows[i] = { ...rows[i], [key]: value };
+      return { ...prev, holidays: rows };
+    });
+  }
+  function removeHoliday(i: number) {
+    setSiteSettings((prev) => ({
+      ...prev,
+      holidays: (prev.holidays ?? []).filter((_, idx) => idx !== i),
+    }));
+  }
+
   const loading = tab === "form" ? formLoading : siteLoading;
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -586,7 +610,90 @@ export default function SettingsPage() {
                 </p>
               </div>
 
-              {/* ── Notes ── */}
+              {/* ── Holidays & closures ── */}
+              <div style={{ background: "#fff", border: "1px solid #dbe2ee", borderRadius: 14, padding: "20px 22px" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
+                  <div>
+                    <h2 style={{ margin: "0 0 3px", fontSize: ".95rem", fontWeight: 800, display: "flex", alignItems: "center", gap: 8 }}>
+                      🏖️ Holidays &amp; closures
+                    </h2>
+                    <p style={{ margin: 0, fontSize: ".78rem", color: "#64748b" }}>
+                      SLA alerts are paused and users see a notice during these periods.
+                    </p>
+                  </div>
+                  <button type="button" onClick={addHoliday}
+                    style={{ display: "flex", alignItems: "center", gap: 6, border: "1px solid #dbe2ee", borderRadius: 8, padding: "6px 12px", background: "#f8fafc", cursor: "pointer", fontSize: ".82rem", fontWeight: 700 }}>
+                    <Plus size={13} aria-hidden="true" /> Add closure
+                  </button>
+                </div>
+
+                {(siteSettings.holidays ?? []).length === 0 ? (
+                  <p style={{ fontSize: ".82rem", color: "#94a3b8", fontStyle: "italic", margin: 0 }}>
+                    No holidays configured. Add one above to pause SLA alerts during college closures.
+                  </p>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {(siteSettings.holidays ?? []).map((row, i) => {
+                      const today = new Date().toISOString().slice(0, 10);
+                      const isActive = row.start && row.end && row.start <= today && today <= row.end;
+                      const isPast   = row.end && row.end < today;
+                      return (
+                        <div key={i} style={{
+                          display: "grid", gridTemplateColumns: "1fr auto auto auto",
+                          gap: 10, alignItems: "center",
+                          padding: "10px 12px", borderRadius: 10,
+                          background: isActive ? "#fef9c3" : isPast ? "#f8fafc" : "#fff",
+                          border: `1px solid ${isActive ? "#fcd34d" : "#e2e8f0"}`,
+                        }}>
+                          <input
+                            type="text"
+                            value={row.label}
+                            placeholder="e.g. Dashain Break"
+                            onChange={(e) => updateHoliday(i, "label", e.target.value)}
+                            style={{ border: "1px solid #94a3b8", borderRadius: 8, padding: "7px 11px", fontSize: ".88rem" }}
+                          />
+                          <input
+                            type="date"
+                            value={row.start}
+                            onChange={(e) => updateHoliday(i, "start", e.target.value)}
+                            style={{ border: "1px solid #94a3b8", borderRadius: 8, padding: "7px 9px", fontSize: ".85rem" }}
+                            aria-label="Start date"
+                          />
+                          <input
+                            type="date"
+                            value={row.end}
+                            onChange={(e) => updateHoliday(i, "end", e.target.value)}
+                            style={{ border: "1px solid #94a3b8", borderRadius: 8, padding: "7px 9px", fontSize: ".85rem" }}
+                            aria-label="End date"
+                          />
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            {isActive && (
+                              <span style={{ fontSize: ".7rem", fontWeight: 800, background: "#fef08a", color: "#854d0e", padding: "2px 7px", borderRadius: 999 }}>
+                                Active
+                              </span>
+                            )}
+                            {isPast && (
+                              <span style={{ fontSize: ".7rem", fontWeight: 700, background: "#f1f5f9", color: "#94a3b8", padding: "2px 7px", borderRadius: 999 }}>
+                                Past
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => removeHoliday(i)}
+                              aria-label={`Remove ${row.label || "holiday"}`}
+                              style={{ width: 30, height: 30, border: "1px solid #fecaca", borderRadius: 7, background: "#fff", cursor: "pointer", color: "#dc2626", display: "grid", placeItems: "center" }}
+                            >
+                              <Trash2 size={13} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* ── Contact page notes ── */}
               <div style={{ background: "#fff", border: "1px solid #dbe2ee", borderRadius: 14, padding: "20px 22px" }}>
                 <h2 style={{ margin: "0 0 16px", fontSize: ".95rem", fontWeight: 800 }}>
                   Contact page notes

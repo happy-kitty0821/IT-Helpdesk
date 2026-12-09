@@ -895,7 +895,7 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
         model = SiteSettings
         fields = (
             'support_email', 'office_location', 'office_phone',
-            'office_hours',
+            'office_hours', 'holidays',
             'walk_in_note', 'accessibility_note', 'account_recovery_note',
             'institution_name', 'department_name', 'helpdesk_tagline',
             'recovery_credentials_destination',
@@ -938,6 +938,34 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
             if not isinstance(item['day'], str) or not isinstance(item['hours'], str):
                 raise serializers.ValidationError(
                     f'Item {i}: "day" and "hours" must be strings.'
+                )
+        return value
+
+    def validate_holidays(self, value):
+        """
+        Validate that holidays is a list of {label, start, end} dicts with ISO dates.
+        """
+        import datetime
+        if not isinstance(value, list):
+            raise serializers.ValidationError('holidays must be a list.')
+        for i, item in enumerate(value):
+            if not isinstance(item, dict):
+                raise serializers.ValidationError(f'Holiday {i} must be an object.')
+            for key in ('label', 'start', 'end'):
+                if key not in item:
+                    raise serializers.ValidationError(
+                        f'Holiday {i} must have "{key}" key.'
+                    )
+            for key in ('start', 'end'):
+                try:
+                    datetime.date.fromisoformat(item[key])
+                except (ValueError, TypeError):
+                    raise serializers.ValidationError(
+                        f'Holiday {i}: "{key}" must be a valid date (YYYY-MM-DD).'
+                    )
+            if item['start'] > item['end']:
+                raise serializers.ValidationError(
+                    f'Holiday {i}: "start" must not be after "end".'
                 )
         return value
 

@@ -83,10 +83,30 @@ def check_stale_tickets(self):
     """
     Periodic task: scan for stale tickets and fire ticket_stale notifications.
     """
-    from .models import Ticket
+    from .models import Ticket, SiteSettings
     from .notifications import send_event
 
     now = timezone.now()
+
+    # ── Holiday guard ─────────────────────────────────────────────────────
+    # If today falls within a configured college holiday period, skip all
+    # SLA alerting. Tickets will not be flagged as overdue during closures.
+    today_str = now.date().isoformat()
+    try:
+        site = SiteSettings.get()
+        for holiday in (site.holidays or []):
+            start = holiday.get('start', '')
+            end   = holiday.get('end', '')
+            if start and end and start <= today_str <= end:
+                label = holiday.get('label', 'a holiday')
+                logger.info(
+                    'check_stale_tickets: skipped — today (%s) is within "%s" (%s to %s).',
+                    today_str, label, start, end,
+                )
+                return
+    except Exception as exc:
+        logger.warning('check_stale_tickets: could not read holiday settings: %s', exc)
+
     helpdesk_url = getattr(settings, 'HELPDESK_URL', 'http://localhost:3000')
     cooldown_delta = timedelta(hours=settings.SLA_ALERT_COOLDOWN_HOURS)
 

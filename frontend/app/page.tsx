@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+﻿import type { Metadata } from "next";
 import { ArrowRight, BookOpen, Clock3, Search, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 import { AnnouncementModal } from "@/components/announcement-modal";
@@ -10,6 +10,7 @@ import { SiteHeader } from "@/components/site-header";
 // ── Office-hours helpers ──────────────────────────────────────────────────────
 
 interface OfficeHourRow { day: string; hours: string; }
+interface HolidayRow   { label: string; start: string; end: string; }
 
 /** Map day names to JS getDay() values (0 = Sunday). */
 const DAY_INDEX: Record<string, number> = {
@@ -66,9 +67,9 @@ function isWithinOfficeHours(rows: OfficeHourRow[]): boolean {
   return false; // no matching row → assume closed
 }
 
-/** Fetch office hours from SiteSettings; returns fallback on error. */
-async function getOfficeHours(): Promise<OfficeHourRow[]> {
-  const FALLBACK: OfficeHourRow[] = [
+/** Fetch office hours + holidays from SiteSettings; returns fallback on error. */
+async function getSiteSchedule(): Promise<{ officeHours: OfficeHourRow[]; holidays: HolidayRow[] }> {
+  const FALLBACK_HOURS: OfficeHourRow[] = [
     { day: "Sunday",    hours: "10:00 AM – 4:00 PM" },
     { day: "Monday",    hours: "10:00 AM – 4:00 PM" },
     { day: "Tuesday",   hours: "10:00 AM – 4:00 PM" },
@@ -79,13 +80,28 @@ async function getOfficeHours(): Promise<OfficeHourRow[]> {
   ];
   try {
     const res = await fetch(`${process.env.DJANGO_INTERNAL_URL ?? "http://127.0.0.1:8000"}/api/v1/settings/site/`, { cache: "no-store" });
-    if (!res.ok) return FALLBACK;
-    const data = await res.json() as { office_hours?: OfficeHourRow[] };
+    if (!res.ok) return { officeHours: FALLBACK_HOURS, holidays: [] };
+    const data = await res.json() as { office_hours?: OfficeHourRow[]; holidays?: HolidayRow[] };
     const rows = data.office_hours;
-    return Array.isArray(rows) && rows.length > 0 ? rows : FALLBACK;
+    return {
+      officeHours: Array.isArray(rows) && rows.length > 0 ? rows : FALLBACK_HOURS,
+      holidays:    Array.isArray(data.holidays) ? data.holidays : [],
+    };
   } catch {
-    return FALLBACK;
+    return { officeHours: FALLBACK_HOURS, holidays: [] };
   }
+}
+
+/** Return the active holiday if today falls within any holiday period, else null. */
+function getActiveHoliday(holidays: HolidayRow[]): HolidayRow | null {
+  // Use Nepal Standard Time (UTC+5:45)
+  const nstOffset = (5 * 60 + 45) * 60 * 1000;
+  const nstDate   = new Date(Date.now() + nstOffset);
+  const today     = nstDate.toISOString().slice(0, 10); // YYYY-MM-DD in NST
+  for (const h of holidays) {
+    if (h.start && h.end && h.start <= today && today <= h.end) return h;
+  }
+  return null;
 }
 
 // ── Server-side search helpers ────────────────────────────────────────────────
@@ -178,8 +194,9 @@ const jsonLd = {
 // ── Page ──────────────────────────────────────────────────────────────────────
 export default async function Home({ searchParams }: { searchParams: Promise<{ q?: string }> }) {
   const { q = "" } = await searchParams;
-  const officeHours = await getOfficeHours();
-  const isOpen      = isWithinOfficeHours(officeHours);
+  const { officeHours, holidays } = await getSiteSchedule();
+  const activeHoliday = getActiveHoliday(holidays);
+  const isOpen = !activeHoliday && isWithinOfficeHours(officeHours);
 
   // Fetch guide and software search results server-side when a query is present.
   // Runs in parallel with each other (both start simultaneously).
@@ -209,10 +226,13 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
                 borderColor: "color-mix(in srgb, #b91c1c 28%, transparent)",
               }}>
                 <i aria-hidden="true" style={isOpen ? undefined : { background: "#b91c1c" }} />
-                {isOpen
-                  ? "IT support is available during college hours"
-                  : "Outside office hours — tickets may not get an immediate response"}
+                {activeHoliday
+                  ? `College closed — ${activeHoliday.label}`
+                  : isOpen
+                    ? "IT support is available during college hours"
+                    : "Outside office hours — tickets may not get an immediate response"}
               </span>
+
               <h1 id="page-title">What can we help you with?</h1>
               <p>
                 Report an issue, follow your request, or find a trusted guide from the IIC IT &amp; NOC team.
@@ -241,6 +261,32 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
             </aside>
           </HeroAnimations>
         </section>
+
+        {/* ── Holiday banner ── */}
+        {activeHoliday && (
+          <div style={{
+            background: "#fef3c7", borderTop: "3px solid #f59e0b",
+            padding: "14px 0",
+          }}>
+            <div className="shell" style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <span style={{ fontSize: "1.2rem" }} aria-hidden="true">🏖️</span>
+              <div>
+                <strong style={{ color: "#92400e", fontSize: ".92rem" }}>
+                  College closed — {activeHoliday.label}
+                </strong>
+                <p style={{ margin: "2px 0 0", fontSize: ".82rem", color: "#78350f" }}>
+                  You can still submit tickets. Our team will respond when normal
+                  operations resume on{" "}
+                  <strong>
+                    {new Intl.DateTimeFormat("en-GB", { dateStyle: "long" }).format(
+                      new Date(activeHoliday.end + "T00:00:00")
+                    )}
+                  </strong>.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* ── Services ── */}
         <section className="services-section" id="services" aria-labelledby="services-heading">
