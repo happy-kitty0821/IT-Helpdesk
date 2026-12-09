@@ -5004,11 +5004,19 @@ class TwoFactorDevicesView(APIView):
     Authenticated.  Lists the current user's registered devices.
     """
     def get(self, request):
-        from .models import UserDevice
+        from .models import TwoFactorConfig, UserDevice
 
         devices = UserDevice.objects.filter(user=request.user)
+        try:
+            config = request.user.twofactor_config
+            twofa = {
+                'is_enabled':   config.is_enabled,
+                'confirmed_at': config.confirmed_at,
+            }
+        except TwoFactorConfig.DoesNotExist:
+            twofa = {'is_enabled': False, 'confirmed_at': None}
         return Response(
-            {'devices': [_serialize_device(d) for d in devices]},
+            {**twofa, 'devices': [_serialize_device(d) for d in devices]},
             status=status.HTTP_200_OK,
         )
 

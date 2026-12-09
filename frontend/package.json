@@ -9,14 +9,17 @@
     "lint": "eslint ."
   },
   "dependencies": {
+    "@fingerprintjs/fingerprintjs": "^5.3.0",
     "lucide-react": "^0.468.0",
     "motion": "^12.23.12",
     "next": "16.1.6",
+    "qrcode": "^1.5.4",
     "react": "19.2.3",
     "react-dom": "19.2.3"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
     "eslint": "^9.39.1",

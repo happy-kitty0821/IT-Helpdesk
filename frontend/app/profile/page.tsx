@@ -3,12 +3,14 @@
 import { motion, AnimatePresence } from "motion/react";
 import {
   ArrowRight, CheckCircle2, Clock, Eye, EyeOff, KeyRound,
-  Loader2, Mail, Save, ShieldAlert, Ticket, User, XCircle,
+  Loader2, Mail, Save, ShieldAlert, ShieldCheck, ShieldOff, Smartphone,
+  Ticket, User, XCircle,
 } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { SiteHeader } from "@/components/site-header";
-import { csrfToken, type AuthUser } from "@/lib/auth";
+import { TwoFactorEnroll } from "@/components/two-factor-enroll";
+import { authGet, authPostRaw, csrfToken, type AuthUser } from "@/lib/auth";
 import { staggerContainer, fadeUp } from "@/lib/animations";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -156,6 +158,220 @@ function EmailVerificationBanner({ email, onVerified }: { email: string; onVerif
         )}
       </div>
     </motion.div>
+  );
+}
+
+// ── Two-factor authentication card (Security tab) ─────────────────────────────
+
+type TwoFactorDevice = {
+  id: number;
+  user_agent_summary: string;
+  ip_address: string;
+  first_seen: string;
+  last_seen: string;
+  is_revoked: boolean;
+};
+
+type TwoFactorState = {
+  is_enabled: boolean;
+  confirmed_at: string | null;
+  devices: TwoFactorDevice[];
+};
+
+function formatDateTime(value: string | null) {
+  if (!value) return "Never";
+  return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" })
+    .format(new Date(value));
+}
+
+function TwoFactorCard() {
+  const [state,     setState]     = useState<TwoFactorState | null>(null);
+  const [error,     setError]     = useState("");
+  const [notice,    setNotice]     = useState("");
+  const [enrolling, setEnrolling] = useState(false);
+  const [showDisable, setShowDisable] = useState(false);
+  const [disableOtp,  setDisableOtp]  = useState("");
+  const [disabling,   setDisabling]   = useState(false);
+  const [revokingId,  setRevokingId]  = useState<number | null>(null);
+
+  async function refresh() {
+    const data = await authGet<TwoFactorState>("2fa/devices");
+    if (data) setState(data);
+    else setError("Could not load two-factor status.");
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const data = await authGet<TwoFactorState>("2fa/devices");
+      if (cancelled) return;
+      if (data) setState(data);
+      else setError("Could not load two-factor status.");
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  async function disableTwoFactor(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setDisabling(true); setError(""); setNotice("");
+    try {
+      const { response, data } = await authPostRaw("2fa/disable", { otp: disableOtp });
+      if (!response.ok) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "That code is incorrect.");
+      }
+      setNotice("Two-factor authentication has been disabled.");
+      setShowDisable(false); setDisableOtp("");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not disable 2FA.");
+    } finally { setDisabling(false); }
+  }
+
+  async function revokeDevice(id: number) {
+    setRevokingId(id); setError(""); setNotice("");
+    try {
+      const { response, data } = await authPostRaw(`2fa/devices/${id}/revoke`, {});
+      if (!response.ok) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Could not revoke the device.");
+      }
+      setNotice("Device removed from your trusted devices.");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not revoke the device.");
+    } finally { setRevokingId(null); }
+  }
+
+  const activeDevices = (state?.devices ?? []).filter((d) => !d.is_revoked);
+
+  return (
+    <div className="profile-form-card" style={{ marginTop: 24 }}>
+      <div className="profile-form-card-header">
+        <ShieldCheck size={16} aria-hidden="true" />
+        <h2>Two-factor authentication</h2>
+      </div>
+      <div className="profile-form" style={{ paddingTop: 0 }}>
+
+        <AnimatePresence mode="wait">
+          {notice && (
+            <motion.p key="n" className="admin-notice" role="status"
+              initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
+              style={{ marginBottom: 20, display: "flex", alignItems: "center", gap: 7 }}>
+              <CheckCircle2 size={15} aria-hidden="true" /> {notice}
+            </motion.p>
+          )}
+          {error && (
+            <motion.p key="e" className="auth-error" role="alert"
+              initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
+              style={{ marginBottom: 20 }}>
+              {error}
+            </motion.p>
+          )}
+        </AnimatePresence>
+
+        {!state ? (
+          <div style={{ display: "flex", justifyContent: "center", paddingBlock: 24 }}>
+            <Loader2 className="spin" size={22} style={{ color: "var(--brand)" }} aria-label="Loading 2FA status" />
+          </div>
+        ) : state.is_enabled ? (
+          <>
+            <p style={{ margin: "0 0 20px", color: "var(--muted)", fontSize: ".9rem", lineHeight: 1.6 }}>
+              <strong style={{ color: "#15803d" }}>Enabled</strong> — confirmed{" "}
+              {new Intl.DateTimeFormat("en-GB", { dateStyle: "medium" }).format(new Date(state.confirmed_at ?? ""))}.
+              A code from your authenticator app is required when signing in from an unrecognised device.
+            </p>
+
+            {!showDisable ? (
+              <button type="button" className="secondary-button"
+                onClick={() => setShowDisable(true)}
+                style={{ display: "flex", alignItems: "center", gap: 7, fontSize: ".85rem" }}>
+                <ShieldOff size={14} aria-hidden="true" /> Disable 2FA
+              </button>
+            ) : (
+              <motion.form onSubmit={disableTwoFactor} initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }}
+                style={{ overflow: "hidden", display: "flex", flexDirection: "column", gap: 12, marginBottom: 20 }}>
+                <div className="profile-form-field">
+                  <label htmlFor="tfa-disable-otp">Current 6-digit code</label>
+                  <input id="tfa-disable-otp" inputMode="numeric" pattern="[0-9]*" maxLength={6} minLength={6}
+                    value={disableOtp} onChange={(e) => setDisableOtp(e.target.value.replace(/\D/g, ""))}
+                    placeholder="••••••" autoComplete="one-time-code"
+                    style={{ letterSpacing: "0.35em", textAlign: "center" }} />
+                </div>
+                <div style={{ display: "flex", gap: 10 }}>
+                  <button type="submit" className="primary-button" disabled={disabling || disableOtp.length !== 6}
+                    style={{ display: "flex", alignItems: "center", gap: 7, fontSize: ".85rem" }}>
+                    {disabling ? <><Loader2 size={14} className="spin" aria-hidden="true" /> Disabling…</> : "Confirm disable"}
+                  </button>
+                  <button type="button" className="secondary-button"
+                    onClick={() => { setShowDisable(false); setDisableOtp(""); }}
+                    style={{ fontSize: ".85rem" }}>Cancel</button>
+                </div>
+              </motion.form>
+            )}
+
+            {/* ── Trusted devices ── */}
+            <div style={{ marginTop: 24 }}>
+              <p className="profile-section-eyebrow">Trusted devices</p>
+              {activeDevices.length === 0 ? (
+                <p style={{ margin: 0, color: "var(--muted)", fontSize: ".88rem" }}>
+                  No registered devices yet — the browser you verify a code from is remembered automatically.
+                </p>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {activeDevices.map((device) => (
+                    <div key={device.id}
+                      style={{
+                        display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12,
+                        background: "#f8fafc", border: "1.5px solid #e2e8f0", borderRadius: 10, padding: "11px 14px",
+                      }}>
+                      <div style={{ minWidth: 0 }}>
+                        <span style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 700, fontSize: ".88rem" }}>
+                          <Smartphone size={14} style={{ color: "var(--brand)", flexShrink: 0 }} aria-hidden="true" />
+                          {device.user_agent_summary || "Unknown device"}
+                        </span>
+                        <span style={{ display: "block", color: "var(--muted)", fontSize: ".78rem", marginTop: 3 }}>
+                          Last seen {formatDateTime(device.last_seen)} · {device.ip_address || "unknown IP"}
+                        </span>
+                      </div>
+                      <button type="button" className="secondary-button"
+                        disabled={revokingId !== null}
+                        onClick={() => revokeDevice(device.id)}
+                        style={{ flexShrink: 0, fontSize: ".78rem", padding: "6px 11px" }}>
+                        {revokingId === device.id
+                          ? <Loader2 size={12} className="spin" aria-hidden="true" />
+                          : "Revoke"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <p style={{ margin: "10px 0 0", fontSize: ".78rem", color: "var(--muted)" }}>
+                Revoking a device makes it ask for a 2FA code again at the next sign-in.
+              </p>
+            </div>
+          </>
+        ) : !enrolling ? (
+          <>
+            <p style={{ margin: "0 0 20px", color: "var(--muted)", fontSize: ".9rem", lineHeight: 1.6 }}>
+              Add a second step at sign-in with an authenticator app (Google or Microsoft
+              Authenticator, or any TOTP app). You&apos;ll scan a QR code and get 8 one-time
+              backup codes.
+            </p>
+            <button type="button" className="primary-button" onClick={() => setEnrolling(true)}
+              style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <ShieldCheck size={15} aria-hidden="true" /> Enable 2FA
+            </button>
+          </>
+        ) : (
+          <TwoFactorEnroll
+            onDone={() => {
+              setEnrolling(false);
+              setNotice("Two-factor authentication is now enabled.");
+              refresh();
+            }}
+          />
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -562,6 +778,9 @@ export default function ProfilePage() {
                     </form>
                   </div>
                 </div>
+
+                {/* ── Two-factor authentication ── */}
+                <TwoFactorCard />
               </motion.div>
             )}
 

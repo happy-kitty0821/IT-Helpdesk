@@ -63,7 +63,16 @@ export class SuspensionError extends Error {
   }
 }
 
-type ApiError = { code?: string; detail?: string; suspension_reason?: string; [field: string]: unknown };
+// Payload shape shared by every /api/v1/auth/ JSON response — user data on
+// success, or one of the 2FA flow codes ('2fa_required', '2fa_enrollment_required',
+// '2fa_locked_out') with their extra fields.
+export type AuthPayload = Partial<AuthUser> & {
+  code?: string;
+  pending_token?: string;
+  detail?: string;
+  suspension_reason?: string;
+  [field: string]: unknown;
+};
 
 export async function csrfToken() {
   const response = await fetch("/api/v1/auth/csrf/", { credentials: "include" });
@@ -71,7 +80,9 @@ export async function csrfToken() {
   return (await response.json() as { csrfToken: string }).csrfToken;
 }
 
-export async function authPost(path: string, body: object): Promise<AuthUser> {
+// POST /api/v1/auth/<path>/ that never throws — the login/2FA flows need to
+// inspect non-error statuses (202 pending, 403 enrollment) themselves.
+export async function authPostRaw(path: string, body: object): Promise<{ response: Response; data: AuthPayload }> {
   const token = await csrfToken();
   const response = await fetch(`/api/v1/auth/${path}/`, {
     method: "POST",
@@ -79,7 +90,19 @@ export async function authPost(path: string, body: object): Promise<AuthUser> {
     headers: { "Content-Type": "application/json", "X-CSRFToken": token },
     body: JSON.stringify(body),
   });
-  const data = await response.json().catch(() => ({})) as ApiError;
+  const data = await response.json().catch(() => ({})) as AuthPayload;
+  return { response, data };
+}
+
+// GET /api/v1/auth/<path>/ — returns the parsed body or null on failure.
+export async function authGet<T>(path: string): Promise<T | null> {
+  const response = await fetch(`/api/v1/auth/${path}/`, { credentials: "include", cache: "no-store" });
+  if (!response.ok) return null;
+  return await response.json() as T;
+}
+
+export async function authPost(path: string, body: object): Promise<AuthUser> {
+  const { response, data } = await authPostRaw(path, body);
   if (!response.ok) {
     // Suspension gets its own typed error so the login page can show a distinct UI
     if (data.code === "account_suspended") {

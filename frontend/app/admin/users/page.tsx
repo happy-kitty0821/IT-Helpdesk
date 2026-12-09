@@ -5,7 +5,7 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight,
   Eye, EyeOff, Loader2, Pencil, Plus, Search,
-  ShieldCheck, ShieldOff, Trash2, UserPlus, UserRound, Users, X,
+  ShieldCheck, ShieldOff, Smartphone, Trash2, UserPlus, UserRound, Users, X,
 } from "lucide-react";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -20,6 +20,21 @@ interface PagedUsers {
   count: number; num_pages: number; page: number;
   page_size: number; next: string | null; previous: string | null;
   results: ManagedUser[];
+}
+
+// 2FA status payload from GET /api/v1/admin/users/<id>/2fa/
+interface AdminTwoFactorStatus {
+  is_enabled: boolean;
+  confirmed_at: string | null;
+  last_verified_at: string | null;
+  devices: {
+    id: number;
+    user_agent_summary: string;
+    ip_address: string;
+    first_seen: string;
+    last_seen: string;
+    is_revoked: boolean;
+  }[];
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -69,6 +84,11 @@ function UserAvatar({
 function formatDate(value: string | null) {
   if (!value) return "Never";
   return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium" }).format(new Date(value));
+}
+
+function formatDateTime(value: string | null) {
+  if (!value) return "Never";
+  return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
 
 function messageFrom(data: unknown): string {
@@ -135,6 +155,14 @@ export default function UserManagement() {
   const [viewerIsSuperuser,  setViewerIsSuperuser]  = useState(false);
   const [settingSuperuser,   setSettingSuperuser]   = useState(false);
 
+  // ── Two-factor (admin 2FA status / reset / device distrust) ───────────────
+  const [twoFaStatus,   setTwoFaStatus]   = useState<AdminTwoFactorStatus | null>(null);
+  const [loadingTwoFa,  setLoadingTwoFa]  = useState(false);
+  const [showReset2fa,  setShowReset2fa]  = useState(false);
+  const [resetReason,   setResetReason]   = useState("");
+  const [resetting2fa,  setResetting2fa]  = useState(false);
+  const [distrustingId, setDistrustingId] = useState<number | null>(null);
+
   // ── Delete ────────────────────────────────────────────────────────────────
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting]                   = useState(false);
@@ -187,17 +215,30 @@ export default function UserManagement() {
   );
 
   // ── Editor open/close ─────────────────────────────────────────────────────
+  async function loadTwoFa(userId: number) {
+    setLoadingTwoFa(true);
+    try {
+      const res = await fetch(`/api/v1/admin/users/${userId}/2fa/`, { credentials: "include", cache: "no-store" });
+      if (!res.ok) throw new Error("Could not load 2FA status.");
+      setTwoFaStatus(await res.json() as AdminTwoFactorStatus);
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not load 2FA status."); }
+    finally { setLoadingTwoFa(false); }
+  }
+
   async function openEditor(user: ManagedUser) {
     setEditing(user); setGrants([]); setLoadingRoles(true);
     setError(""); setShowSuspendForm(false); setSuspendReason(""); setShowDeleteConfirm(false);
+    setShowReset2fa(false); setResetReason(""); setTwoFaStatus(null);
     try { setGrants(await getUserRoles(user.id)); }
     catch (e) { setError(e instanceof Error ? e.message : "Could not load roles."); }
     finally { setLoadingRoles(false); }
+    loadTwoFa(user.id);
   }
 
   function closeEditor() {
     setEditing(null); setGrants([]); setShowSuspendForm(false);
     setSuspendReason(""); setShowDeleteConfirm(false);
+    setShowReset2fa(false); setResetReason(""); setTwoFaStatus(null);
   }
 
   // ── Save profile ──────────────────────────────────────────────────────────
@@ -266,7 +307,46 @@ export default function UserManagement() {
     finally { setSettingSuperuser(false); }
   }
 
-  // ── Delete ────────────────────────────────────────────────────────────────
+  // ── Admin 2FA reset (reason mandatory) ────────────────────────────────────
+  async function handleReset2fa() {
+    if (!editing || !resetReason.trim()) return;
+    setResetting2fa(true); setError(""); setNotice("");
+    try {
+      const token = await csrfToken();
+      const res = await fetch(`/api/v1/admin/users/${editing.id}/2fa/reset/`, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": token },
+        body: JSON.stringify({ reason: resetReason }),
+      });
+      const data = await res.json().catch(() => ({})) as Record<string, unknown>;
+      if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Could not reset 2FA.");
+      setNotice(`${editing.name} must enroll in 2FA again at their next sign-in.`);
+      setShowReset2fa(false); setResetReason("");
+      await loadTwoFa(editing.id);
+    } catch (e) { setError(e instanceof Error ? e.message : "2FA reset failed."); }
+    finally { setResetting2fa(false); }
+  }
+
+  // ── Admin device distrust ─────────────────────────────────────────────────
+  async function handleDistrust(deviceId: number) {
+    if (!editing) return;
+    setDistrustingId(deviceId); setError(""); setNotice("");
+    try {
+      const token = await csrfToken();
+      const res = await fetch(`/api/v1/admin/users/${editing.id}/devices/${deviceId}/distrust/`, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": token },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({})) as Record<string, unknown>;
+      if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Could not distrust the device.");
+      setNotice("Device distrusted — it will be challenged for a 2FA code at the next sign-in.");
+      await loadTwoFa(editing.id);
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not distrust the device."); }
+    finally { setDistrustingId(null); }
+  }
+
+  // ── Delete account ────────────────────────────────────────────────────────
   async function handleDelete() {
     if (!editing) return;
     setDeleting(true); setError(""); setNotice("");
@@ -854,6 +934,126 @@ export default function UserManagement() {
                     </p>
                   </div>
                 )}
+
+                {/* ── Two-factor authentication ── */}
+                <div className="perm-section">
+                  <div className="perm-section-header" style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                    <ShieldCheck size={13} style={{ color: "#0d9488" }} aria-hidden="true" />
+                    Two-factor authentication
+                    {loadingTwoFa && <Loader2 className="spin" size={13} aria-label="Loading 2FA status" />}
+                  </div>
+
+                  {loadingTwoFa && !twoFaStatus ? (
+                    <p style={{ margin: 0, fontSize: ".8rem", color: "#94a3b8" }}>Loading 2FA status…</p>
+                  ) : twoFaStatus && (
+                    <>
+                      {/* Status chip */}
+                      <div style={{
+                        display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12,
+                        background: twoFaStatus.is_enabled ? "#f0fdfa" : "#f8fafc",
+                        border: `1px solid ${twoFaStatus.is_enabled ? "#99f6e4" : "#e2e8f0"}`,
+                        borderRadius: 9, padding: "11px 13px", marginBottom: 10,
+                      }}>
+                        <div>
+                          <p style={{ margin: "0 0 3px", fontWeight: 750, fontSize: ".84rem", color: twoFaStatus.is_enabled ? "#115e59" : "#374151" }}>
+                            {twoFaStatus.is_enabled ? "Enabled" : "Not enabled"}
+                          </p>
+                          <p style={{ margin: 0, fontSize: ".75rem", color: "#64748b" }}>
+                            {twoFaStatus.is_enabled
+                              ? `Confirmed ${formatDate(twoFaStatus.confirmed_at)} · last verified ${formatDateTime(twoFaStatus.last_verified_at)}`
+                              : "This account signs in with a password only."}
+                          </p>
+                        </div>
+
+                        {/* Reset — staff accounts only make sense, but any enrolled user can be reset */}
+                        {twoFaStatus.is_enabled && (
+                          <button type="button" disabled={resetting2fa}
+                            onClick={() => setShowReset2fa((v) => !v)}
+                            style={{
+                              flexShrink: 0, border: "1px solid #fda4af", borderRadius: 8,
+                              padding: "6px 11px", background: "#fef2f2", color: "#dc2626",
+                              cursor: resetting2fa ? "wait" : "pointer", fontSize: ".78rem", fontWeight: 700,
+                              display: "flex", alignItems: "center", gap: 5, fontFamily: "inherit",
+                            }}>
+                            <ShieldOff size={12} aria-hidden="true" /> Reset 2FA
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Reset reason form */}
+                      <AnimatePresence>
+                        {showReset2fa && twoFaStatus.is_enabled && (
+                          <motion.div key="r2fa" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} style={{ overflow: "hidden", marginBottom: 10 }}>
+                            <div className="susp-form-wrap">
+                              <label>
+                                Reason <span style={{ fontWeight: 400, color: "#94a3b8" }}>(audited, required)</span>
+                                <textarea rows={3} maxLength={500} value={resetReason} onChange={(e) => setResetReason(e.target.value)}
+                                  placeholder="e.g. User lost their phone and visited the IT &amp; NOC counter with ID." />
+                              </label>
+                              <div className="susp-form-actions">
+                                <button type="button" className="secondary-button" style={{ fontSize: ".82rem" }}
+                                  onClick={() => { setShowReset2fa(false); setResetReason(""); }}>Cancel</button>
+                                <button type="button" className="btn-suspend-confirm" disabled={resetting2fa || !resetReason.trim()} onClick={handleReset2fa}>
+                                  {resetting2fa
+                                    ? <><Loader2 size={13} className="spin" aria-hidden="true" /> Resetting…</>
+                                    : <><ShieldOff size={13} aria-hidden="true" /> Confirm reset</>}
+                                </button>
+                              </div>
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+
+                      {/* Registered devices */}
+                      {twoFaStatus.devices.length > 0 && (
+                        <div>
+                          <p style={{ margin: "0 0 7px", fontSize: ".78rem", fontWeight: 700, color: "#374151" }}>Registered devices</p>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            {twoFaStatus.devices.map((device) => (
+                              <div key={device.id}
+                                style={{
+                                  display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10,
+                                  background: device.is_revoked ? "#f8fafc" : "#f0fdfa",
+                                  border: `1px solid ${device.is_revoked ? "#e2e8f0" : "#99f6e4"}`,
+                                  borderRadius: 8, padding: "9px 11px",
+                                  opacity: device.is_revoked ? 0.65 : 1,
+                                }}>
+                                <div style={{ minWidth: 0 }}>
+                                  <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: ".8rem" }}>
+                                    <Smartphone size={13} style={{ color: "#0d9488", flexShrink: 0 }} aria-hidden="true" />
+                                    {device.user_agent_summary || "Unknown device"}
+                                    {device.is_revoked && (
+                                      <span style={{ fontSize: ".68rem", fontWeight: 700, color: "#dc2626", background: "#fef2f2", borderRadius: 6, padding: "2px 7px" }}>
+                                        Distrusted
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span style={{ display: "block", color: "#64748b", fontSize: ".72rem", marginTop: 2 }}>
+                                    Last seen {formatDateTime(device.last_seen)} · {device.ip_address || "unknown IP"}
+                                  </span>
+                                </div>
+                                {!device.is_revoked && (
+                                  <button type="button" disabled={distrustingId !== null}
+                                    onClick={() => handleDistrust(device.id)}
+                                    style={{
+                                      flexShrink: 0, border: "1px solid #e2e8f0", borderRadius: 7,
+                                      padding: "5px 10px", background: "#f1f5f9", color: "#475569",
+                                      cursor: distrustingId !== null ? "wait" : "pointer",
+                                      fontSize: ".74rem", fontWeight: 700, fontFamily: "inherit",
+                                    }}>
+                                    {distrustingId === device.id
+                                      ? <Loader2 size={11} className="spin" aria-hidden="true" />
+                                      : "Distrust"}
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
 
               </div>
 
